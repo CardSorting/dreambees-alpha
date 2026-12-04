@@ -1,0 +1,25 @@
+[package]
+name = "heav3ns-press"
+version = "0.1.0"
+edition = "2021"
+authors = ["HEAV3NS-PRESS Contributors"]
+description = "RUST-NATIVE. AUTONOMOUS. DEPLOY-AND-ABANDON PUBLISHING INFRASTRUCTURE."
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1.43", features = ["full"] }
+axum = "0.7.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+uuid = { version = "=1.16.0", features = ["v4", "v7", "serde"] }
+libc = "0.2"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+[dev-dependencies]
+tempfile = "3.2"
+http-body-util = "0.1"

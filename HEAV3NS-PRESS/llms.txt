@@ -1,0 +1,41 @@
+# HEAV3NS-PRESS
+
+> Rust-Native, Autonomous, Deploy-and-Abandon Publishing Infrastructure that operates without permanent human administration.
+
+## Start Here
+- [AGENTS.md](AGENTS.md): Operational acquisition protocol for autonomous coding agents.
+- [SOUL.md](SOUL.md): Seven operating principles for agents working in this repository.
+- [README.md](README.md): Architecture overview, quickstart, CLI commands, and MCP setup.
+- [docs/README.md](docs/README.md): Diátaxis and Institutional Memory Documentation Hub.
+- [docs/DOCS_GUIDE.md](docs/DOCS_GUIDE.md): Documentation taxonomy and principles.
+- [docs/architecture/current.md](docs/architecture/current.md): Detailed 5-zone Joyzoning architecture, WAL crash recovery, and Merkle backups.
+- [docs/MCP_GUIDE.md](docs/MCP_GUIDE.md): Model Context Protocol setup for Claude Desktop, Cursor, and Antigravity.
+- [docs/CONSTITUTION.md](docs/CONSTITUTION.md): The 6 immutable laws of HEAV3NS-PRESS.
+- [docs/CODEBASE_STANDARDS.md](docs/CODEBASE_STANDARDS.md): Spatial boundary discipline and AI rules.
+- [docs/OPERATIONS.md](docs/OPERATIONS.md): Operations runbook, telemetry, and systemd service.
+
+## Institutional Engineering Memory
+- [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`ADR-0001..0006`).
+- [docs/playbooks/README.md](docs/playbooks/README.md): Incident & operational playbooks (`PB-01..05`).
+- [docs/wiki/README.md](docs/wiki/README.md): Engineering wiki, mental models, and Rust recipes.
+- [docs/postmortems/README.md](docs/postmortems/README.md): Blameless SRE postmortems (`PM-001..005`).
+- [docs/kb/README.md](docs/kb/README.md): 3-Tier Knowledge Base and symptom diagnosis matrix.
+- [docs/papers/README.md](docs/papers/README.md): Research papers, companion brief, philosophy, and whitepaper.
+- [docs/api/README.md](docs/api/README.md): Public Rust API, CLI reference, and error catalog.
+
+## Architectural Zones
+- `DOMAIN` (`src/domain/`): Pure business logic, content lifecycle state machine, validation policies, and trait contracts (`src/domain/interfaces/`). Hard Invariant: 0% I/O.
+- `CORE` (`src/core/`): Autonomous supervisor engine, content orchestration, self-healing coordinator, and preservation engine. Coordinates domain and interfaces.
+- `INFRASTRUCTURE` (`src/infrastructure/`): Concrete adapters: WAL file store, content-addressable storage (CAS), Merkle backup manager, state reconciler, system inspector.
+- `PLUMBING` (`src/plumbing/`): Pure, stateless primitives: SHA-256 hash/Merkle math, ID generator, slugifier, ISO 8601 time helpers, markdown-to-HTML parser.
+- `UI` (`src/ui/`, `src/main.rs`, `docs/`): Axum HTTP server, CLI runner, MCP stdio agent server, terminal presenters, responsive HTML views, and documentation.
+
+## Agent-Native Operations
+- **MCP Stdio Server**: `heav3ns-press mcp` (tools: `publish_post`, `list_posts`, `get_post`, `search_posts`, `list_revisions`, `rollback_revision`, `get_diagnostics`, `reconcile_and_heal`, `create_backup`, `list_backups`, `restore_backup`, `list_quarantine`, `run_tick`)
+- **CLI JSON Mode**: Add `--json` to any command (`heav3ns-press list --json`, `heav3ns-press status --json`, `heav3ns-press doctor --json`, `heav3ns-press revisions <slug> --json`, `heav3ns-press rollback <slug> <v> --json`)
+- **Web Endpoints**:
+  - `GET /llms.txt`: Machine-readable summary and index for LLM context budgets.
+  - `GET /.well-known/agent.json`: Agent capability schema.
+  - `GET /api/posts`: REST content management.
+  - `GET /feed.atom` and `GET /rss.xml`: Atom and RSS feeds.
+  - `GET /healthz`, `/readyz`, `/metrics`, `/diagnostics`: Observability probes.

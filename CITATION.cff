@@ -1,0 +1,7 @@
+cff-version: 1.2.0
+message: "If you use Dreambees Omega, please cite it using this metadata."
+title: "Dreambees Omega"
+version: "0.1.0"
+license: Apache-2.0
+authors:
+  - name: "Dreambees Omega Contributors"

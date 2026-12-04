@@ -1,0 +1,8 @@
+// [LAYER: DOMAIN]
+//! Domain layer barrel. Zero I/O, zero infrastructure/ui dependencies.
+
+pub mod errors;
+pub mod store;
+
+pub use errors::FabricError;
+pub use store::*;

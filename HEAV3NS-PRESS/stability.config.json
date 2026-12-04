@@ -1,0 +1,88 @@
+{
+  "version": "1.0.0",
+  "theme": "strict",
+  "scanAgentConfig": true,
+  "layers": {
+    "domain": {
+      "optimalLogicDensity": 0.15,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 5000,
+      "paths": [
+        "src/domain",
+        "spec",
+        "commission.md"
+      ]
+    },
+    "core": {
+      "optimalLogicDensity": 0.05,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 3000,
+      "paths": [
+        "src/core",
+        "workflows"
+      ]
+    },
+    "infrastructure": {
+      "optimalLogicDensity": 0.05,
+      "maxIOEntropy": 1.0,
+      "maxComplexity": 10000,
+      "paths": [
+        "src/infrastructure"
+      ]
+    },
+    "plumbing": {
+      "optimalLogicDensity": 0.0,
+      "maxIOEntropy": 0.0,
+      "maxComplexity": 500,
+      "paths": [
+        "src/plumbing"
+      ]
+    },
+    "ui": {
+      "optimalLogicDensity": 0.0,
+      "maxIOEntropy": 1.0,
+      "maxComplexity": 15000,
+      "paths": [
+        "src/ui",
+        "src/main.rs",
+        "src/lib.rs",
+        "docs",
+        "templates",
+        "scripts",
+        "README.md",
+        "AGENTS.md",
+        "SOUL.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "THIRD_PARTY_NOTICES.md",
+        "VALIDATION_REPORT.md",
+        "llms.txt"
+      ]
+    }
+  },
+  "global": {
+    "maxPathDepth": 4,
+    "maxRelativeImportDepth": 3,
+    "integrityAlertThreshold": 0.7,
+    "fileSizeTiers": {
+      "fatModuleWarning": 800,
+      "tier1Max": 1000,
+      "tier2Max": 1500,
+      "hardSimplicityCap": 2500
+    }
+  },
+  "compositionRoots": [
+    "src/main.rs",
+    "src/lib.rs"
+  ],
+  "exclude": [
+    "target",
+    ".git",
+    "tests/fixtures",
+    ".heav3ns"
+  ]
+}
+

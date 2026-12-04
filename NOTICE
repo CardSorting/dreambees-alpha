@@ -1,0 +1,32 @@
+GALXAI (HEAV3NS Federated Inference Fabric & GALX Commerce)
+Copyright 2026 HEAV3NS
+
+This product includes software developed by HEAV3NS.
+
+ATTRIBUTION & REDISTRIBUTION (Apache License 2.0, Section 4(d))
+Any redistribution of this Work or Derivative Works, in Source or Object form,
+must retain this NOTICE file and include a readable copy of these attribution
+notices in accordance with Section 4(d) of the Apache License, Version 2.0.
+
+TRADEMARKS (Apache License 2.0, Section 6)
+"GALX", "GALXAI", "HEAV3NS", "JoyRide", and "Joyzoning" (and their associated
+logos and service marks) are trademarks or trade names of HEAV3NS. The Apache
+License, Version 2.0 does not grant permission to use these trade names,
+trademarks, service marks, or product names, except as required for reasonable
+and customary use in describing the origin of the Work and reproducing the
+content of this NOTICE file.
+
+PATENT DEFENSIVE TERMINATION & PRIOR ART (Apache License 2.0, Section 3)
+If any entity institutes patent litigation (including a cross-claim or
+counterclaim in a lawsuit) alleging that the Work or a Contribution incorporated
+within the Work constitutes direct or contributory patent infringement, all
+patent licenses granted to that entity under the Apache License, Version 2.0
+for this Work terminate automatically as of the date such litigation is filed.
+
+All technical disclosures in this repository are published as public prior
+art under the Apache License, Version 2.0. See PATENTS.md for the full
+defensive patent strategy, non-assertion pledge, and prior art statement.
+
+SUBPACKAGES
+The nested subpackages under `HEAV3NS-PRESS/` and `HEAV3NS-MICRO/` are
+governed by their own separate LICENSE files and metadata.
