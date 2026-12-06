@@ -16,6 +16,26 @@ use crate::domain::{
 use crate::ledger::{LedgerState, LedgerWalEntry};
 use crate::plumbing::crypto::sha256_hex;
 
+fn merge_unique_strings(existing: Option<&Vec<String>>, incoming: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(prev) = existing {
+        for item in prev {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    for item in incoming {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn prepare_media_record(
     state: &LedgerState,
     in_batch_assets: &std::collections::HashMap<String, MediaAssetRecord>,
@@ -122,8 +142,14 @@ fn prepare_media_record(
         original_prompt,
         canonical_description: req.canonical_description.trim().to_string(),
         visual_attributes: req.visual_attributes.clone(),
-        prompt_aliases: req.prompt_aliases.clone(),
-        retrieval_tags: req.retrieval_tags.clone(),
+        prompt_aliases: merge_unique_strings(
+            existing.map(|e| &e.prompt_aliases),
+            &req.prompt_aliases,
+        ),
+        retrieval_tags: merge_unique_strings(
+            existing.map(|e| &e.retrieval_tags),
+            &req.retrieval_tags,
+        ),
         derived_index: DerivedRetrievalIndex::default(),
         provenance: AnnotationProvenance {
             schema_version: LOOKUP_SCHEMA_VERSION,

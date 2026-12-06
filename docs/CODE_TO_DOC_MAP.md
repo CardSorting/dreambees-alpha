@@ -14,4 +14,6 @@ Maps source modules to their owning documentation.
 | [`src/api.rs`](../src/api.rs), [`src/main.rs`](../src/main.rs) | Axum HTTP API & Server Entrypoint | [`README.md`](../README.md), [`GETTING_STARTED.md`](GETTING_STARTED.md) |
 | [`frontend/src/`](../frontend/src/App.tsx) | Storefront & Admin React SPA | [`README.md`](../README.md), [`PROJECT_MAP.md`](PROJECT_MAP.md) |
 | [`ideogram_crawler/`](../ideogram_crawler/README.md), [`tests/test_ideogram_crawler.py`](../tests/test_ideogram_crawler.py) | Ideogram.ai Explore Feed Crawler (`GLXB` v1 Shards) | [`ideogram_crawler/README.md`](../ideogram_crawler/README.md) |
+| [`pixai_crawler/`](../pixai_crawler/README.md), [`tests/test_pixai_crawler.py`](../tests/test_pixai_crawler.py) | PixAI.art Tag & Artwork Crawler (`GLXB` v1 Shards) | [`pixai_crawler/README.md`](../pixai_crawler/README.md) |
+| [`pixai_crawler/`](../pixai_crawler/README.md), [`tests/test_pixai_crawler.py`](../tests/test_pixai_crawler.py) | PixAI.art Tag, Home & Sitemap Crawler (`GLXB` v1 Shards) | [`pixai_crawler/README.md`](../pixai_crawler/README.md) |
 | [`tests/store_and_kernel.rs`](../tests/store_and_kernel.rs), [`tests/lookup_kernel.rs`](../tests/lookup_kernel.rs) | Integration, Lookup Kernel & WAL Recovery Tests | [`GETTING_STARTED.md`](GETTING_STARTED.md), [`SECURITY_BEST_PRACTICES.md`](SECURITY_BEST_PRACTICES.md) |

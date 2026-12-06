@@ -24,15 +24,33 @@ pub fn parse_mage_url(raw_url: &str) -> Result<MageAssetTrace, FabricError> {
         FabricError::BadRequest("Mage.space URL is missing an object path".to_string())
     })?;
 
-    if !host.ends_with("mage.space") {
-        return Err(FabricError::BadRequest(format!(
-            "unsupported media host '{host}'; expected *.mage.space"
-        )));
-    }
-
     let path = path_and_query.split('?').next().unwrap_or(path_and_query);
     let path = path.split('#').next().unwrap_or(path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    if host_matches(host, "pixai.art") {
+        return parse_generic_cdn_trace(trimmed, host, path, &segments, "pixai", "webp", false);
+    }
+
+    if host_matches(host, "ideogram.ai") {
+        return parse_generic_cdn_trace(trimmed, host, path, &segments, "ideogram", "png", true);
+    }
+
+    if host_matches(host, "civitai.com") {
+        return parse_generic_cdn_trace(trimmed, host, path, &segments, "civitai", "webp", false);
+    }
+
+    if host.eq_ignore_ascii_case("cdn.discordapp.com")
+        || host.eq_ignore_ascii_case("media.discordapp.net")
+    {
+        return parse_generic_cdn_trace(trimmed, host, path, &segments, "discord", "png", false);
+    }
+
+    if !host_matches(host, "mage.space") {
+        return Err(FabricError::BadRequest(format!(
+            "unsupported media host '{host}'; expected *.mage.space, *.pixai.art, ideogram.ai, *.civitai.com, or discordapp CDN"
+        )));
+    }
 
     if host.eq_ignore_ascii_case("resize.mage.space") {
         let last_seg = segments.last().copied().ok_or_else(|| {
@@ -153,6 +171,56 @@ fn decode_base64_str(input: &str) -> Result<String, FabricError> {
     })
 }
 
+fn host_matches(host: &str, domain: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == domain || lower.ends_with(&format!(".{domain}"))
+}
+
+fn parse_generic_cdn_trace(
+    trimmed_url: &str,
+    host: &str,
+    path: &str,
+    segments: &[&str],
+    default_creation: &str,
+    default_ext: &str,
+    strip_at_suffix: bool,
+) -> Result<MageAssetTrace, FabricError> {
+    let last_seg = segments.last().copied().ok_or_else(|| {
+        FabricError::BadRequest(format!(
+            "{default_creation} URL is missing an object path segment"
+        ))
+    })?;
+    let (raw_stem, file_format) = match last_seg.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (last_seg, default_ext.to_string()),
+    };
+    let image_id = if strip_at_suffix {
+        raw_stem
+            .split('@')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_stem)
+            .to_string()
+    } else {
+        raw_stem.to_string()
+    };
+    let creation_id = if segments.len() >= 2 {
+        segments[..segments.len() - 1].join("-")
+    } else {
+        default_creation.to_string()
+    };
+    Ok(MageAssetTrace {
+        original_url: trimmed_url.to_string(),
+        cdn_host: host.to_string(),
+        creation_id,
+        image_id,
+        file_format,
+        object_path: path.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_mage_url;
@@ -165,5 +233,40 @@ mod tests {
         assert_eq!(trace.creation_id, "1U71w3GBRtUPjvYaRra43GOYyYl2");
         assert_eq!(trace.image_id, "282fe648e01d6782f36e3bdbd96be3ad");
         assert_eq!(trace.file_format, "jpg");
+    }
+
+    #[test]
+    fn parses_multi_source_media_urls_and_rejects_unknown_hosts() {
+        let ideo = parse_mage_url("https://ideogram.ai/assets/image/balanced/response/resp_123@2k")
+            .expect("ideogram");
+        assert_eq!(ideo.cdn_host, "ideogram.ai");
+        assert_eq!(ideo.image_id, "resp_123");
+        assert_eq!(ideo.creation_id, "assets-image-balanced-response");
+        assert_eq!(ideo.file_format, "png");
+
+        let pixai =
+            parse_mage_url("https://images-ng.pixai.art/gi/orig/be2af5ca-dc6b").expect("pixai");
+        assert_eq!(pixai.cdn_host, "images-ng.pixai.art");
+        assert_eq!(pixai.image_id, "be2af5ca-dc6b");
+        assert_eq!(pixai.creation_id, "gi-orig");
+        assert_eq!(pixai.file_format, "webp");
+
+        let civ = parse_mage_url(
+            "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA/abc-123/width=450/img_9.jpeg",
+        )
+        .expect("civitai");
+        assert_eq!(civ.cdn_host, "image.civitai.com");
+        assert_eq!(civ.image_id, "img_9");
+        assert_eq!(civ.file_format, "jpeg");
+
+        let disc = parse_mage_url("https://cdn.discordapp.com/attachments/111/222/render.png")
+            .expect("discord");
+        assert_eq!(disc.cdn_host, "cdn.discordapp.com");
+        assert_eq!(disc.image_id, "render");
+        assert_eq!(disc.creation_id, "attachments-111-222");
+        assert_eq!(disc.file_format, "png");
+
+        assert!(parse_mage_url("https://evil-ideogram.ai/a/b.png").is_err());
+        assert!(parse_mage_url("https://example.com/a/b.png").is_err());
     }
 }

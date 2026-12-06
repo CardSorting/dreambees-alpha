@@ -6,6 +6,8 @@ Behavior, interface, and documentation changes are recorded in [`docs/changelog/
 <!-- AUTOROLL:START -->
 ## Unreleased Highlights
 
+- **Multi-Source Media Trace Parsing & Tag-Merging Ingestion** ([`src/domain/lookup/mage_trace.rs`](src/domain/lookup/mage_trace.rs), [`src/core/lookup/ingestion.rs`](src/core/lookup/ingestion.rs))
+- **PixAI.art Media & Tag Crawler (`GLXB` v1 Shards)** ([`pixai_crawler/`](pixai_crawler/README.md), [`tests/test_pixai_crawler.py`](tests/test_pixai_crawler.py))
 - **Ideogram.ai Explore Media Crawler (`GLXB` v1 Shards)** ([`ideogram_crawler/`](ideogram_crawler/README.md), [`tests/test_ideogram_crawler.py`](tests/test_ideogram_crawler.py))
 - **GALX Pseudo-Inference Lookup Kernel, Modular Sharded JSONB & HEAV3NS-MICRO Zlib Compression** ([`src/plumbing/compression.rs`](src/plumbing/compression.rs), [`src/domain/lookup/`](src/domain/lookup/mod.rs), [`src/core/lookup/`](src/core/lookup/mod.rs), [`src/ledger.rs`](src/ledger.rs), [`src/api.rs`](src/api.rs), [`src/main.rs`](src/main.rs), [`tests/lookup_kernel.rs`](tests/lookup_kernel.rs))
 - **Single-Tenant Storefront, WAL/CAS Database Kernel & HEAV3NS-PRESS Integration** ([`src/ledger.rs`](src/ledger.rs), [`src/storage.rs`](src/storage.rs), [`src/infrastructure/press_bridge.rs`](src/infrastructure/press_bridge.rs), [`src/core/store_service.rs`](src/core/store_service.rs), [`src/api.rs`](src/api.rs), [`frontend/src/App.tsx`](frontend/src/App.tsx))

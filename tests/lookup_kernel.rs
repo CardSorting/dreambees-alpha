@@ -577,3 +577,64 @@ fn parse_resize_mage_space_url_decodes_underlying_cdn_trace() {
     assert_eq!(trace.image_id, "282fe648e01d6782f36e3bdbd96be3ad");
     assert_eq!(trace.file_format, "jpg");
 }
+
+#[test]
+fn galx_kernel_ingests_pixai_glxb_v1_shard_directory() {
+    let dir = tempdir().expect("tempdir");
+    let shards_dir = dir.path().join("pixai_shards");
+    std::fs::create_dir_all(&shards_dir).unwrap();
+
+    // Build a GLXB v1 shard matching `pixai_crawler/extractor.py` output.
+    let record = serde_json::json!({
+        "id": "2069181963206718028",
+        "mediaId": "778711129436147307",
+        "url": "https://images-ng.pixai.art/images/orig/ed3076a3-2cb7-4bf7-9022-23b7f08a44ca",
+        "original_url": "https://images-ng.pixai.art/images/orig/ed3076a3-2cb7-4bf7-9022-23b7f08a44ca",
+        "title": "Angel Portrait",
+        "prompt": "watercolor pastel anime angel girl with white hair and wings",
+        "username": "pix_artist",
+        "source_project": "https://pixai.art/tags/artwork/original",
+        "source_record_id": "https://pixai.art/artwork/2069181963206718028",
+        "file_metadata": {
+            "file_format": "webp",
+            "width": 1232,
+            "height": 1632,
+            "file_size_bytes": 123456,
+            "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "perceptual_hash": "LKO2?U%2Tw=w"
+        },
+        "original_prompt": "watercolor pastel anime angel girl with white hair and wings",
+        "canonical_description": "watercolor pastel anime angel girl with white hair and wings",
+        "visual_attributes": {},
+        "prompt_aliases": [],
+        "retrieval_tags": ["original", "watercolor", "angel"],
+        "extraction_source": "https://pixai.art/artwork/2069181963206718028",
+        "annotation_method": "pixai_turbo_stream_ssr",
+        "failure_reason": null
+    });
+    let payload = serde_json::to_vec(&record).unwrap();
+    let mut shard = Vec::new();
+    shard.extend_from_slice(b"GLXB");
+    shard.extend_from_slice(&1u16.to_le_bytes());
+    shard.extend_from_slice(&1u32.to_le_bytes());
+    shard.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    shard.extend_from_slice(&payload);
+    std::fs::write(shards_dir.join("shard_0000.jsonb"), shard).unwrap();
+
+    let kernel = build_lookup_kernel(Some(dir.path())).expect("build lookup kernel");
+    let report = kernel
+        .ingest_sharded_jsonb_dir(&shards_dir)
+        .expect("ingest pixai GLXB v1 shard directory");
+    assert_eq!(report.total_submitted, 1);
+    assert_eq!(report.ingested_count, 1);
+    assert_eq!(report.failed_count, 0);
+
+    let response = kernel
+        .lookup("watercolor anime angel white hair", 5)
+        .expect("lookup ingested pixai artwork");
+    assert!(!response.matches.is_empty());
+    assert_eq!(
+        response.matches[0].original_url,
+        "https://images-ng.pixai.art/images/orig/ed3076a3-2cb7-4bf7-9022-23b7f08a44ca"
+    );
+}
