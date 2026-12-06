@@ -107,6 +107,14 @@ python3 -m pixai_crawler.graphql_wave \
   --workers 32
 ```
 
+### 7. Browser-VPN Recovery Bridge (`pixai_crawler.browser_bridge`)
+
+When Japanese or region-filtered tags are only accessible through an authenticated Chrome session with a browser VPN extension (`x-country-code: JP`), `pixai_crawler/browser_bridge.py` runs a loopback HTTP + `postMessage` `/receiver` collector on `127.0.0.1:8799` so the browser session drives `listArtworks` and `.data` fetches while persisting `GLXB` v1 shards, `seen_ids.txt`, `tag_ids.json`, and `tag_wave_state.json` atomically:
+
+```bash
+python3 pixai_crawler/browser_bridge.py --out-dir .dreambees-local/pixai_shards/recovered --port 8799
+```
+
 ---
 
 ## Investigating the USA vs. Japan Tag Issue (Without a Paid VPN)

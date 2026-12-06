@@ -472,6 +472,63 @@ class TestPixaiCrawler(unittest.TestCase):
         self.assertEqual(decode_http_body(raw_gz, "gzip"), '{"hello":"pixai"}')
         self.assertEqual(decode_http_body(b'{"plain":true}', ""), '{"plain":true}')
 
+    def test_browser_bridge_state_prioritizes_region_skipped_and_writes_shards(self) -> None:
+        from pixai_crawler.browser_bridge import PixaiRecoveryState
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            (out_dir / "all_tags.json").write_text(
+                json.dumps({"tags": ["normal_tag", "jp_blocked_tag"]}), encoding="utf-8"
+            )
+            (out_dir / "tag_ids.json").write_text(
+                json.dumps({"normal_tag": "1001"}), encoding="utf-8"
+            )
+            (out_dir / "tag_wave_state.json").write_text(
+                json.dumps(
+                    {
+                        "waves_completed": 1,
+                        "completed_tags": [],
+                        "skipped_tags": {"jp_blocked_tag": "http_404_or_region_filtered"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state = PixaiRecoveryState(out_dir, shard_size=2)
+            state.sync_catalog([{"id": "2002", "codeName": "umamusume"}])
+
+            batch = state.next_batch(size=10, mode="priority")["batch"]
+            slugs = [b["slug"] for b in batch]
+            self.assertEqual(slugs[0], "umamusume")
+            self.assertIn("jp_blocked_tag", slugs)
+            self.assertEqual(slugs.index("jp_blocked_tag") < slugs.index("normal_tag"), True)
+
+            res = state.ingest_batch(
+                {
+                    "completed": [
+                        {
+                            "slug": "jp_blocked_tag",
+                            "pages": 1,
+                            "items": [
+                                {
+                                    "id": "77001",
+                                    "prompts": "jp shrine maidens",
+                                    "tacks": [{"id": "3003", "codeName": "jp_blocked_tag"}],
+                                    "media": {"publicUrl": "https://images-ng.pixai.art/images/orig/77001"},
+                                }
+                            ],
+                        }
+                    ]
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["session_recovered_from_skipped"], 1)
+            self.assertEqual(res["total_media"], 1)
+            flushed = state.flush()
+            self.assertEqual(len(flushed["flushed_shards"]), 1)
+            records = _decode_jsonb_shard(Path(flushed["flushed_shards"][0]).read_bytes())
+            self.assertEqual(records[0]["id"], "77001")
+            self.assertEqual(records[0]["retrieval_tags"], ["jp_blocked_tag"])
+
 
 if __name__ == "__main__":
     unittest.main()

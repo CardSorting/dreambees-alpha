@@ -5,6 +5,8 @@ import fcntl
 import json
 import os
 import struct
+import threading
+import uuid
 from pathlib import Path
 
 JSONB_MAGIC = b"GLXB"
@@ -26,15 +28,33 @@ DEFAULT_CHECKPOINT = {
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Atomically write bytes to path using temp file + fsync + os.replace."""
+    """Atomically write bytes to path using unique temp file + fsync + os.replace + dir fsync."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp = path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        try:
+            fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_text(path: Path, text: str) -> None:

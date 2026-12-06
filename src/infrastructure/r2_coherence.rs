@@ -212,6 +212,11 @@ pub fn atomic_backup_existing(src: &Path, dst: &Path) -> Result<(), FabricError>
     if fs::hard_link(src, &link_tmp).is_ok() {
         fs::rename(&link_tmp, dst)
             .map_err(|e| FabricError::Internal(format!("failed to rotate backup link: {e}")))?;
+        // On POSIX, rename(A, B) is a no-op if A and B already share the same inode;
+        // ensure any leftover link_tmp is removed before disarming the guard.
+        if link_tmp.exists() {
+            let _ = fs::remove_file(&link_tmp);
+        }
         guard.disarm();
         if let Some(parent) = dst.parent() {
             fsync_dir(parent);
