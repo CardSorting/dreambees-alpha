@@ -61,6 +61,10 @@ impl StoreService {
         self.ledger.force_compact()
     }
 
+    pub fn lookup_kernel(&self) -> crate::core::GalxLookupKernel {
+        crate::core::GalxLookupKernel::new(self.ledger.clone(), self.r2.clone())
+    }
+
     // -------------------------------------------------------------------------
     // Store Config & HEAV3NS-PRESS Pages
     // -------------------------------------------------------------------------
@@ -1555,6 +1559,8 @@ impl StoreService {
                 published: true,
             })?;
         }
+
+        self.lookup_kernel().seed_default_asset_if_empty()?;
 
         Ok(())
     }

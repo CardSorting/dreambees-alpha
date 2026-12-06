@@ -1,0 +1,38 @@
+[
+  {
+    "query": "cybernetic woman",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "silver-white bob hair and red eyes with mechanical facial implants",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "red-tinted round glasses and glossy black futuristic armor",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "dark plum-purple studio backdrop with red vertical streaks",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "crimson red and glossy black with dramatic studio rim lighting",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "highly detailed anime sci-fi digital illustration",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "three-quarter portrait looking back over shoulder",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "silver-haired anime cyborg girl with red hairpins and gold armor joints",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "white-haired android with red eyewear",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  }
+]

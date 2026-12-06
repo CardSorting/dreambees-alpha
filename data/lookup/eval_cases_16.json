@@ -1,0 +1,38 @@
+[
+  {
+    "query": "white-haired android with red eyewear",
+    "expected_image_ids": ["95ce15e9d598d3a180c23d31a9bcbf99"]
+  },
+  {
+    "query": "black cat flame wizard in crimson robe casting blue fire",
+    "expected_image_ids": ["0cf7f585ad5551c332017436f949e551"]
+  },
+  {
+    "query": "purple felt puppet count with monocle and bat wing cape beside number 1",
+    "expected_image_ids": ["7dc4294c693d540e05efb5b8032a59c5"]
+  },
+  {
+    "query": "solar system planets sculpted as numbers 1 through 8",
+    "expected_image_ids": ["3421e350da62f4a6c16389071b94faef"]
+  },
+  {
+    "query": "blonde teacher in sunlit classroom with green chalkboard",
+    "expected_image_ids": ["db708543e3aad55607f1697313eb8420"]
+  },
+  {
+    "query": "elven woman with red high ponytail and face markings",
+    "expected_image_ids": ["a52bfcdf4c6c6527f3d024b18dcc52ed"]
+  },
+  {
+    "query": "giant mango shaped like number 5 in orchard",
+    "expected_image_ids": ["2e2db6c98c8c9e132c6227c22dd90c14"]
+  },
+  {
+    "query": "watercolor cartoon town with houses road and moon",
+    "expected_image_ids": ["6c12272036972c3c64b8d6f6c0b1b134"]
+  },
+  {
+    "query": "crystal pentagonal mobius strip knot on black fabric",
+    "expected_image_ids": ["0e498ce70f89e22918d7c5290cdc8a7b"]
+  }
+]

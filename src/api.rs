@@ -21,10 +21,10 @@ use uuid::Uuid;
 use crate::core::StoreService;
 use crate::domain::{
     AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest, CheckoutCartRequest,
-    CreateProductRequest, CreatePromotionRequest, FabricError, FulfillOrderRequest, LoginRequest,
-    PublicUser, RegisterRequest, TransitionOrderRequest, UpdateCartItemRequest,
-    UpdateProductRequest, UpdateStoreConfigRequest, UpsertPageRequest, UserRole,
-    ValidatePromoRequest,
+    CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError, FulfillOrderRequest,
+    LoginRequest, PublicUser, RegisterRequest, TransitionOrderRequest, UpdateCartItemRequest,
+    UpdateProductRequest, UpdateStoreConfigRequest, UpsertMediaAssetRequest, UpsertPageRequest,
+    UserRole, ValidatePromoRequest,
 };
 use crate::plumbing::sync::SlidingWindowRateLimiter;
 
@@ -145,6 +145,16 @@ pub fn build_router(store: StoreService) -> Router {
         .route("/api/auth/logout", post(logout_handler))
         .route("/api/auth/password", post(change_password_handler))
         .route("/api/auth/me", get(me_handler))
+        // GALX Pseudo-Inference Lookup routes
+        .route(
+            "/api/lookup",
+            get(lookup_get_handler).post(lookup_post_handler),
+        )
+        .route("/api/lookup/assets", get(list_lookup_assets_handler))
+        .route(
+            "/api/lookup/assets/:image_id",
+            get(get_lookup_asset_handler),
+        )
         // Admin routes
         .route("/api/admin/store", put(admin_update_store_handler))
         .route(
@@ -183,6 +193,25 @@ pub fn build_router(store: StoreService) -> Router {
         .route("/api/admin/pages/:slug", delete(admin_delete_page_handler))
         .route("/api/admin/stats", get(admin_stats_handler))
         .route("/api/admin/compact", post(admin_compact_handler))
+        .route(
+            "/api/admin/lookup/assets",
+            post(admin_upsert_lookup_asset_handler),
+        )
+        .route(
+            "/api/admin/lookup/assets/:image_id",
+            delete(admin_delete_lookup_asset_handler),
+        )
+        .route(
+            "/api/admin/lookup/rebuild",
+            post(admin_rebuild_lookup_handler),
+        )
+        .route(
+            "/api/admin/lookup/resolve-url",
+            post(admin_resolve_lookup_url_handler),
+        )
+        .route("/api/admin/lookup/stats", get(admin_lookup_stats_handler))
+        .route("/api/admin/lookup/batch", post(admin_lookup_batch_handler))
+        .route("/api/admin/lookup/eval", post(admin_lookup_eval_handler))
         .with_state(state);
 
     let frontend_dir = std::env::var("DREAMBEES_FRONTEND_DIR")
@@ -813,6 +842,176 @@ async fn admin_compact_handler(State(state): State<AppState>, headers: HeaderMap
     }
     match state.store.force_compact() {
         Ok(()) => Json(json!({ "compacted": true })).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LookupQueryParams {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct LookupPostReq {
+    prompt: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct LookupAssetsFilter {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResolveUrlReq {
+    url: String,
+}
+
+async fn lookup_get_handler(
+    State(state): State<AppState>,
+    Query(params): Query<LookupQueryParams>,
+) -> Response {
+    let prompt = params.q.unwrap_or_default();
+    let limit = params.limit.unwrap_or(10);
+    match state.store.lookup_kernel().lookup(&prompt, limit) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn lookup_post_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LookupPostReq>,
+) -> Response {
+    let limit = req.limit.unwrap_or(10);
+    match state.store.lookup_kernel().lookup(&req.prompt, limit) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn list_lookup_assets_handler(
+    State(state): State<AppState>,
+    Query(filter): Query<LookupAssetsFilter>,
+) -> Response {
+    let assets = state
+        .store
+        .lookup_kernel()
+        .list_assets(filter.status.as_deref());
+    Json(json!({ "assets": assets })).into_response()
+}
+
+async fn get_lookup_asset_handler(
+    State(state): State<AppState>,
+    Path(image_id): Path<String>,
+) -> Response {
+    match state.store.lookup_kernel().get_asset(&image_id) {
+        Ok(asset) => Json(asset).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_upsert_lookup_asset_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertMediaAssetRequest>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    match state.store.lookup_kernel().ingest_asset(req) {
+        Ok(asset) => (StatusCode::CREATED, Json(asset)).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_delete_lookup_asset_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(image_id): Path<String>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    match state.store.lookup_kernel().delete_asset(&image_id) {
+        Ok(()) => Json(json!({ "deleted": true })).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_rebuild_lookup_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    match state.store.lookup_kernel().rebuild_index() {
+        Ok(rebuilt) => Json(json!({ "rebuilt": rebuilt })).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn admin_resolve_lookup_url_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveUrlReq>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    match state.store.lookup_kernel().resolve_mage_url(&req.url) {
+        Ok(trace) => Json(trace).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct LookupBatchReq {
+    assets: Vec<UpsertMediaAssetRequest>,
+}
+
+#[derive(Deserialize)]
+struct LookupEvalReq {
+    k: Option<usize>,
+    cases: Vec<EvalCase>,
+}
+
+async fn admin_lookup_stats_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    Json(state.store.lookup_kernel().corpus_stats()).into_response()
+}
+
+async fn admin_lookup_batch_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LookupBatchReq>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    let report = state.store.lookup_kernel().ingest_batch(req.assets);
+    Json(report).into_response()
+}
+
+async fn admin_lookup_eval_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LookupEvalReq>,
+) -> Response {
+    if let Err(e) = require_admin(&state.store, &headers) {
+        return map_error(e);
+    }
+    let k = req.k.unwrap_or(5);
+    match state
+        .store
+        .lookup_kernel()
+        .evaluate_retrieval(&req.cases, k)
+    {
+        Ok(report) => Json(report).into_response(),
         Err(e) => map_error(e),
     }
 }

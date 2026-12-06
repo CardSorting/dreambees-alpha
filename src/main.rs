@@ -1,9 +1,39 @@
 // [LAYER: UI]
-//! Dreambees Omega server entrypoint.
+//! Dreambees Omega server and GALX lookup CLI entrypoint.
 
+use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
-use dreambees_omega::{api::build_router, build_store_service};
+use dreambees_omega::domain::lookup::parse_mage_url;
+use dreambees_omega::domain::{EvalCase, UpsertMediaAssetRequest};
+use dreambees_omega::{api::build_router, build_lookup_kernel, build_store_service};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct CrawlManifestItem {
+    original_url: String,
+    source_profile: Option<String>,
+    item_url: Option<String>,
+    visible_prompt: Option<String>,
+    visible_title: Option<String>,
+}
+
+fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let output = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", url])
+        .output()
+        .map_err(|e| format!("failed to spawn curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "curl failed ({}): {}",
+            output.status,
+            stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -17,10 +47,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(".dreambees-local")));
 
+    let mut subcommand: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut limit: usize = 10;
+    let mut eval_k: usize = 5;
+    let mut no_compact = false;
+
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "serve" => {}
+            "serve"
+            | "lookup-scan"
+            | "lookup-ingest"
+            | "lookup-ingest-shards"
+            | "lookup-backup-shards"
+            | "lookup-restore-shards"
+            | "lookup-recover"
+            | "lookup-query"
+            | "lookup-eval"
+            | "lookup-stats"
+            | "lookup-check" => {
+                subcommand = Some(args[i].clone());
+            }
             "--host" if i + 1 < args.len() => {
                 host = args[i + 1].clone();
                 i += 1;
@@ -36,9 +84,226 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--in-memory" => {
                 data_dir = None;
             }
-            _ => {}
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse().unwrap_or(10);
+                i += 1;
+            }
+            "--k" if i + 1 < args.len() => {
+                eval_k = args[i + 1].parse().unwrap_or(5);
+                i += 1;
+            }
+            "--no-compact" => {
+                no_compact = true;
+            }
+            other => {
+                positional.push(other.to_string());
+            }
         }
         i += 1;
+    }
+
+    match subcommand.as_deref() {
+        Some("lookup-scan") => {
+            let scan_root = positional
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let refs = kernel.scan_directory_for_mage_traces(&scan_root)?;
+            println!("{}", serde_json::to_string_pretty(&refs)?);
+            return Ok(());
+        }
+        Some("lookup-ingest") => {
+            let manifest_path = positional
+                .first()
+                .ok_or("usage: lookup-ingest <manifest.json>")?;
+            let raw = fs::read_to_string(manifest_path)?;
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let report = kernel.ingest_from_manifest_json(&raw)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Some("lookup-recover") => {
+            let manifest_path = positional
+                .first()
+                .ok_or("usage: lookup-recover <crawl_manifest.json>")?;
+            let raw = fs::read_to_string(manifest_path)?;
+            let items: Vec<CrawlManifestItem> = serde_json::from_str(&raw)?;
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+
+            let mut recovered = 0usize;
+            let mut failed = 0usize;
+            let mut total_bytes = 0usize;
+
+            for item in items {
+                let prompt = item
+                    .visible_prompt
+                    .clone()
+                    .or(item.visible_title.clone())
+                    .unwrap_or_default();
+                let source_project = item
+                    .source_profile
+                    .clone()
+                    .unwrap_or_else(|| "mage.space".to_string());
+
+                match fetch_url_bytes(&item.original_url) {
+                    Ok(bytes) => {
+                        let byte_len = bytes.len();
+                        let record = kernel.ingest_asset(UpsertMediaAssetRequest {
+                            original_url: item.original_url.clone(),
+                            source_project: Some(source_project),
+                            source_record_id: item.item_url.clone(),
+                            file_metadata: None,
+                            original_prompt: item.visible_prompt.clone(),
+                            canonical_description: prompt,
+                            visual_attributes: Default::default(),
+                            prompt_aliases: vec![],
+                            retrieval_tags: vec!["mage.space".to_string()],
+                            extraction_source: item.source_profile.clone(),
+                            annotation_method: Some("mage_browser_crawl_recover_v1".to_string()),
+                            failure_reason: None,
+                        })?;
+                        kernel.cache_raw_media_bytes(&record.image_id, &bytes)?;
+                        recovered += 1;
+                        total_bytes += byte_len;
+                    }
+                    Err(err) => {
+                        let _ = kernel.ingest_asset(UpsertMediaAssetRequest {
+                            original_url: item.original_url.clone(),
+                            source_project: Some(source_project),
+                            source_record_id: item.item_url.clone(),
+                            file_metadata: None,
+                            original_prompt: item.visible_prompt.clone(),
+                            canonical_description: String::new(),
+                            visual_attributes: Default::default(),
+                            prompt_aliases: vec![],
+                            retrieval_tags: vec![],
+                            extraction_source: item.source_profile.clone(),
+                            annotation_method: Some("mage_browser_crawl_recover_v1".to_string()),
+                            failure_reason: Some(err),
+                        });
+                        failed += 1;
+                    }
+                }
+            }
+
+            let (r2_objects, r2_bytes) = kernel.backup_compact()?;
+            let stats = kernel.corpus_stats();
+            let summary = serde_json::json!({
+                "recovered_count": recovered,
+                "failed_count": failed,
+                "recovered_bytes": total_bytes,
+                "r2_backup": { "objects": r2_objects, "bytes": r2_bytes },
+                "d1_corpus_stats": stats
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            return Ok(());
+        }
+        Some("lookup-query") => {
+            let prompt = positional.join(" ");
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let resp = kernel.lookup(&prompt, limit)?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            return Ok(());
+        }
+        Some("lookup-eval") => {
+            let eval_path = positional
+                .first()
+                .ok_or("usage: lookup-eval <eval_cases.json> [--k N]")?;
+            let raw = fs::read_to_string(eval_path)?;
+            let cases: Vec<EvalCase> = serde_json::from_str(&raw)?;
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let report = kernel.evaluate_retrieval(&cases, eval_k)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Some("lookup-stats") => {
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let stats = kernel.corpus_stats();
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+            return Ok(());
+        }
+        Some("lookup-check") => {
+            let input = positional
+                .first()
+                .ok_or("usage: lookup-check <url_or_image_id>")?;
+            let (image_id, mut creation_id) = if input.contains("://") {
+                let trace = parse_mage_url(input)?;
+                (trace.image_id, Some(trace.creation_id))
+            } else {
+                (input.trim().to_string(), None)
+            };
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let (in_d1, in_r2_raw, source_count) = match kernel.get_asset(&image_id) {
+                Ok(asset) => {
+                    creation_id = Some(asset.creation_id);
+                    let raw_present =
+                        matches!(kernel.get_cached_raw_media_bytes(&image_id), Ok(Some(_)));
+                    (true, raw_present, asset.source_references.len())
+                }
+                Err(_) => (false, false, 0),
+            };
+            println!(
+                "{}",
+                serde_json::json!({
+                    "backed_up": in_d1,
+                    "image_id": image_id,
+                    "creation_id": creation_id,
+                    "in_d1": in_d1,
+                    "in_r2_raw": in_r2_raw,
+                    "source_count": source_count,
+                })
+            );
+            return Ok(());
+        }
+        Some("lookup-ingest-shards") => {
+            if positional.is_empty() {
+                return Err("usage: lookup-ingest-shards <shards_dir> [shards_dir2 ...]".into());
+            }
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let mut total_submitted = 0usize;
+            let mut ingested_count = 0usize;
+            let mut deduplicated_count = 0usize;
+            let mut failed_count = 0usize;
+            for dir in &positional {
+                let report = kernel.ingest_sharded_jsonb_dir(std::path::Path::new(dir))?;
+                total_submitted += report.total_submitted;
+                ingested_count += report.ingested_count;
+                deduplicated_count += report.deduplicated_count;
+                failed_count += report.failed_count;
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "total_submitted": total_submitted,
+                    "ingested_count": ingested_count,
+                    "deduplicated_count": deduplicated_count,
+                    "failed_count": failed_count,
+                    "dirs_processed": positional.len()
+                })
+            );
+            return Ok(());
+        }
+        Some("lookup-backup-shards") => {
+            let num_shards = positional
+                .first()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(64);
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let manifest = kernel.export_sharded_jsonb_to_r2(num_shards)?;
+            if !no_compact {
+                kernel.backup_compact()?;
+            }
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            return Ok(());
+        }
+        Some("lookup-restore-shards") => {
+            let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            let restored = kernel.restore_sharded_jsonb_from_r2()?;
+            println!("{}", serde_json::json!({ "restored_records": restored }));
+            return Ok(());
+        }
+        _ => {}
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()

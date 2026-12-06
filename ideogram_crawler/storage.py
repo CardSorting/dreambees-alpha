@@ -1,0 +1,123 @@
+# [LAYER: UI]
+"""Crash-safe atomic storage, GLXB v1 JSONB shard encoder, checkpointing, and flock-safe seen_ids."""
+
+import fcntl
+import json
+import os
+import struct
+from pathlib import Path
+
+JSONB_MAGIC = b"GLXB"
+JSONB_VERSION = 1
+
+DEFAULT_CHECKPOINT = {
+    "next_cursor": None,
+    "total_pages": 0,
+    "total_media": 0,
+    "shards_written": 0,
+    "completed": False,
+}
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Atomically write bytes to path using temp file + fsync + os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    with tmp.open("wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text to path."""
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def encode_jsonb_shard(records: list[dict]) -> bytes:
+    """Encode records into GLXB v1 binary shard format."""
+    buf = bytearray()
+    buf.extend(JSONB_MAGIC)
+    buf.extend(struct.pack("<HI", JSONB_VERSION, len(records)))
+    for rec in records:
+        payload = json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        buf.extend(struct.pack("<I", len(payload)))
+        buf.extend(payload)
+    return bytes(buf)
+
+
+def load_checkpoint(path: Path) -> dict:
+    """Load checkpoint.json or return default checkpoint structure."""
+    path = Path(path)
+    ckpt = dict(DEFAULT_CHECKPOINT)
+    if not path.exists():
+        return ckpt
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        ckpt.update(data)
+    return ckpt
+
+
+def save_checkpoint(path: Path, checkpoint: dict) -> None:
+    """Atomically persist checkpoint.json."""
+    payload = {
+        "next_cursor": checkpoint.get("next_cursor"),
+        "total_pages": int(checkpoint.get("total_pages", 0)),
+        "total_media": int(checkpoint.get("total_media", 0)),
+        "shards_written": int(checkpoint.get("shards_written", 0)),
+        "completed": bool(checkpoint.get("completed", False)),
+    }
+    atomic_write_text(Path(path), json.dumps(payload, indent=2) + "\n")
+
+
+def _read_seen_unlocked(path: Path) -> set[str]:
+    if not path.exists():
+        return set()
+    return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def load_seen(path: Path) -> set[str]:
+    """Load seen IDs/URLs from seen_ids.txt under shared fcntl.flock."""
+    path = Path(path)
+    if not path.exists():
+        return set()
+    lock_path = path.with_name(f".{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_SH)
+        try:
+            return _read_seen_unlocked(path)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def save_seen(path: Path, seen_ids: set[str]) -> None:
+    """Atomically save seen_ids.txt under exclusive fcntl.flock."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            content = "\n".join(sorted(seen_ids)) + ("\n" if seen_ids else "")
+            atomic_write_text(path, content)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def merge_seen(path: Path, new_ids: set[str]) -> set[str]:
+    """Atomically merge new_ids into seen_ids.txt under exclusive fcntl.flock."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            merged = _read_seen_unlocked(path) | new_ids
+            content = "\n".join(sorted(merged)) + ("\n" if merged else "")
+            atomic_write_text(path, content)
+            return merged
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

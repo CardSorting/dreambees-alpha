@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    Cart, FabricError, Order, Product, Promotion, StoreConfig, UserAccount, UserSession,
+    Cart, FabricError, MediaAssetRecord, Order, Product, Promotion, StoreConfig, UserAccount,
+    UserSession,
 };
 use crate::infrastructure::r2_coherence::{acquire_lock_at, atomic_write_file, DiskFileLock};
 use crate::plumbing::sync::SharedState;
@@ -113,6 +114,10 @@ pub struct LedgerState {
     pub email_index: HashMap<String, String>,
     pub sessions: HashMap<String, UserSession>,
     #[serde(default)]
+    pub media_assets: HashMap<String, MediaAssetRecord>,
+    #[serde(default)]
+    pub media_content_hash_index: HashMap<String, String>,
+    #[serde(default)]
     pub committed_tx_outcomes: HashMap<String, String>,
     #[serde(default)]
     pub last_applied_seq: u64,
@@ -183,6 +188,18 @@ pub enum LedgerWalEntry {
         seq: u64,
         user_id: String,
     },
+    UpsertMediaAsset {
+        seq: u64,
+        asset: MediaAssetRecord,
+    },
+    UpsertMediaAssetBatch {
+        seq: u64,
+        assets: Vec<MediaAssetRecord>,
+    },
+    DeleteMediaAsset {
+        seq: u64,
+        image_id: String,
+    },
 }
 
 impl LedgerWalEntry {
@@ -201,7 +218,10 @@ impl LedgerWalEntry {
             | Self::UpsertUser { seq, .. }
             | Self::UpsertSession { seq, .. }
             | Self::DeleteSession { seq, .. }
-            | Self::RevokeUserSessions { seq, .. } => *seq,
+            | Self::RevokeUserSessions { seq, .. }
+            | Self::UpsertMediaAsset { seq, .. }
+            | Self::UpsertMediaAssetBatch { seq, .. }
+            | Self::DeleteMediaAsset { seq, .. } => *seq,
         }
     }
 
@@ -313,6 +333,38 @@ impl LedgerWalEntry {
             }
             Self::RevokeUserSessions { seq, user_id } => {
                 state.sessions.retain(|_, s| s.user_id != *user_id);
+                state.last_applied_seq = (*seq).max(state.last_applied_seq);
+            }
+            Self::UpsertMediaAsset { seq, asset } => {
+                if let Some(ref hash) = asset.file_metadata.content_hash {
+                    state
+                        .media_content_hash_index
+                        .insert(hash.clone(), asset.image_id.clone());
+                }
+                state
+                    .media_assets
+                    .insert(asset.image_id.clone(), asset.clone());
+                state.last_applied_seq = (*seq).max(state.last_applied_seq);
+            }
+            Self::UpsertMediaAssetBatch { seq, assets } => {
+                for asset in assets {
+                    if let Some(ref hash) = asset.file_metadata.content_hash {
+                        state
+                            .media_content_hash_index
+                            .insert(hash.clone(), asset.image_id.clone());
+                    }
+                    state
+                        .media_assets
+                        .insert(asset.image_id.clone(), asset.clone());
+                }
+                state.last_applied_seq = (*seq).max(state.last_applied_seq);
+            }
+            Self::DeleteMediaAsset { seq, image_id } => {
+                if let Some(removed) = state.media_assets.remove(image_id) {
+                    if let Some(ref hash) = removed.file_metadata.content_hash {
+                        state.media_content_hash_index.remove(hash);
+                    }
+                }
                 state.last_applied_seq = (*seq).max(state.last_applied_seq);
             }
         }
@@ -787,7 +839,7 @@ impl D1Ledger {
             })
             .map_err(|_| FabricError::Internal("WAL worker unavailable".to_string()))?;
         reply_rx
-            .recv_timeout(Duration::from_millis(5_000))
+            .recv_timeout(Duration::from_millis(30_000))
             .map_err(|_| FabricError::Internal("compaction timed out".to_string()))?
     }
 

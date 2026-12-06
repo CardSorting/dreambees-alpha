@@ -1,0 +1,99 @@
+{
+  "assets": [
+    {
+      "original_url": "https://cdn3.mage.space/creations/Xp8hv8eRdGcjrs1hR7L5GKqULyj1/image/95ce15e9d598d3a180c23d31a9bcbf99.jpg",
+      "source_project": "dreambees-alpha",
+      "source_record_id": "lookup.md#95ce15e9d598d3a180c23d31a9bcbf99",
+      "file_metadata": {
+        "file_format": "jpg",
+        "width": 1096,
+        "height": 1920,
+        "file_size_bytes": 1125143,
+        "content_hash": "959528240bc5320509ea754783ad3b62638b2f8fce6e5bf247e17aac0200db03",
+        "perceptual_hash": null
+      },
+      "original_prompt": null,
+      "canonical_description": "Anime-style cybernetic woman with silver-white bob hair, red hairpins, red eyes, red-tinted round wire-frame glasses, mechanical facial implants on cheek and jawline, and glossy black futuristic armor with brass-gold joints and red circular emblems. Three-quarter portrait looking over her shoulder against a dark plum-purple backdrop with subtle red vertical streaks, dramatic studio lighting, highly detailed sci-fi digital illustration.",
+      "visual_attributes": {
+        "subject": "cybernetic woman",
+        "subject_count": 1,
+        "appearance": [
+          "silver-white bob haircut",
+          "red eyes",
+          "mechanical facial implants on cheek and jawline",
+          "exposed cybernetic neck"
+        ],
+        "clothing_objects": [
+          "red hairpins",
+          "red-tinted round wire-frame glasses",
+          "glossy black futuristic armor with brass-gold mechanical joints and red circular emblems"
+        ],
+        "environment": "dark plum-purple studio backdrop with subtle red vertical streaks",
+        "composition": "three-quarter portrait looking back over right shoulder",
+        "camera_viewpoint": "eye-level three-quarter angle",
+        "color_palette": [
+          "silver-white",
+          "crimson red",
+          "glossy black",
+          "brass-gold",
+          "dark plum-purple"
+        ],
+        "lighting": "soft dramatic studio rim lighting",
+        "artistic_style": "highly detailed anime sci-fi digital illustration",
+        "mood": "intense futuristic",
+        "distinctive_details": [
+          "two red hairpins on right side",
+          "red-tinted round eyewear",
+          "glowing red circular emblems on shoulder, chest, and forearm"
+        ]
+      },
+      "prompt_aliases": [
+        "Silver-haired cybernetic girl with red glasses and hairpins.",
+        "Anime android woman in glossy black armor with gold joints.",
+        "Cyberpunk female cyborg three-quarter portrait.",
+        "White-haired futuristic robot girl looking over her shoulder.",
+        "Red-eyed anime character with mechanical facial implants and red-tinted eyewear."
+      ],
+      "retrieval_tags": [
+        "cybernetic",
+        "android",
+        "silver-haired",
+        "red-glasses",
+        "hairpins",
+        "black-armor",
+        "anime",
+        "sci-fi"
+      ],
+      "extraction_source": "cdn3.mage.space (HTTP 200 recovered) + lookup.md",
+      "annotation_method": "visual_inspection_commission_003"
+    },
+    {
+      "original_url": "https://cdn3.mage.space/creations/Xp8hv8eRdGcjrs1hR7L5GKqULyj1/image/95ce15e9d598d3a180c23d31a9bcbf99.jpg",
+      "source_project": "dreambees-alpha",
+      "source_record_id": "src/domain/lookup.rs#95ce15e9d598d3a180c23d31a9bcbf99",
+      "file_metadata": {
+        "file_format": "jpg",
+        "width": 1096,
+        "height": 1920,
+        "file_size_bytes": 1125143,
+        "content_hash": "959528240bc5320509ea754783ad3b62638b2f8fce6e5bf247e17aac0200db03",
+        "perceptual_hash": null
+      },
+      "original_prompt": null,
+      "canonical_description": "Anime-style cybernetic woman with silver-white bob hair, red hairpins, red eyes, red-tinted round wire-frame glasses, mechanical facial implants on cheek and jawline, and glossy black futuristic armor with brass-gold joints and red circular emblems. Three-quarter portrait looking over her shoulder against a dark plum-purple backdrop with subtle red vertical streaks, dramatic studio lighting, highly detailed sci-fi digital illustration.",
+      "visual_attributes": {
+        "subject": "cybernetic woman",
+        "subject_count": 1
+      },
+      "prompt_aliases": [
+        "Silver-haired cybernetic girl with red glasses and hairpins."
+      ],
+      "retrieval_tags": [
+        "cybernetic",
+        "android"
+      ],
+      "extraction_source": "src/domain/lookup.rs",
+      "annotation_method": "dedup_provenance_link"
+    }
+  ]
+}
