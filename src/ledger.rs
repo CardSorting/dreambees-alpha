@@ -1,13 +1,21 @@
 // [LAYER: INFRASTRUCTURE]
-//! Durable single-tenant `D1Ledger` using the GALXAI WAL + Snapshot Compaction kernel.
+//! Durable single-tenant `D1Ledger` using the GALXAI WAL + Streaming Snapshot Compaction kernel.
 //!
-//! Separates transaction validation (`state.read()`), durable WAL commit + fsync
-//! (`WalWorkerHandle`), and in-memory publication (`state.write()`) so readers
-//! never block behind disk I/O or full-ledger snapshot compaction.
+//! Hardened against OOM and disk corruption:
+//! - Streams `ledger.snapshot.json` (plain or transparent gzip) and `ledger.wal.jsonl` line-by-line
+//!   on `open()` without allocating multi-GB full-file buffers in RAM.
+//! - Uses zero-clone borrowed `SnapshotView<'a>` streaming serialization directly to disk through
+//!   a `BufWriter` (+ fast gzip compression for large corpora), eliminating the 2x state clone and
+//!   pretty-printed `Vec<u8>` RAM spikes.
+//! - Uses atomic WAL segment sealing (`ledger.wal.sealed.jsonl`) + O(1) atomic hard-link `.bak`
+//!   rotation + parent-directory `fsync` so no committed WAL entry can ever be truncated or lost
+//!   on crash, OOM, or power loss.
+//! - Uses OS-level `flock(2)` via `DiskFileLock` so long-running compactions can never be broken
+//!   by stale-lock deletion races.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -15,6 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,12 +33,18 @@ use crate::domain::{
     Cart, FabricError, MediaAssetRecord, Order, Product, Promotion, StoreConfig, UserAccount,
     UserSession,
 };
-use crate::infrastructure::r2_coherence::{acquire_lock_at, atomic_write_file, DiskFileLock};
+use crate::infrastructure::r2_coherence::{
+    acquire_lock_at, atomic_backup_existing, cleanup_stale_temp_files, disk_free_bytes, fsync_dir,
+    DiskFileLock, TempFileGuard,
+};
 use crate::plumbing::sync::SharedState;
 
 const DEFAULT_WAL_COMPACTION_THRESHOLD: usize = 250;
 const DEFAULT_WAL_QUEUE_CAP: usize = 1024;
-const DEFAULT_WAL_QUEUE_TIMEOUT_MS: u64 = 2000;
+const DEFAULT_WAL_QUEUE_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB safety floor
+const AUTO_GZIP_MEDIA_THRESHOLD: usize = 100;
+const STREAM_BUF_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PersistenceStats {
@@ -50,6 +67,22 @@ pub struct PersistenceStats {
     pub worker_errors: u64,
     pub authoritative_seq: u64,
     pub ewma_commit_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LedgerDiskInspection {
+    pub ledger_dir: String,
+    pub snapshot_exists: bool,
+    pub snapshot_bytes: u64,
+    pub snapshot_compressed: bool,
+    pub backup_exists: bool,
+    pub backup_bytes: u64,
+    pub wal_exists: bool,
+    pub wal_bytes: u64,
+    pub sealed_wal_exists: bool,
+    pub sealed_wal_bytes: u64,
+    pub orphan_temp_files: usize,
+    pub disk_free_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +156,47 @@ pub struct LedgerState {
     pub last_applied_seq: u64,
     #[serde(default)]
     pub compacted_seq: u64,
+}
+
+/// Zero-clone borrowed serialization view of `LedgerState` so snapshot compaction
+/// streams directly to disk without cloning multi-GB `media_assets` maps in RAM.
+#[derive(Serialize)]
+struct SnapshotView<'a> {
+    store_config: &'a StoreConfig,
+    products: &'a HashMap<String, Product>,
+    carts: &'a HashMap<String, Cart>,
+    orders: &'a HashMap<String, Order>,
+    order_number_index: &'a HashMap<String, String>,
+    promotions: &'a HashMap<String, Promotion>,
+    users: &'a HashMap<String, UserAccount>,
+    email_index: &'a HashMap<String, String>,
+    sessions: &'a HashMap<String, UserSession>,
+    media_assets: &'a HashMap<String, MediaAssetRecord>,
+    media_content_hash_index: &'a HashMap<String, String>,
+    committed_tx_outcomes: &'a HashMap<String, String>,
+    last_applied_seq: u64,
+    compacted_seq: u64,
+}
+
+impl<'a> From<&'a LedgerState> for SnapshotView<'a> {
+    fn from(s: &'a LedgerState) -> Self {
+        Self {
+            store_config: &s.store_config,
+            products: &s.products,
+            carts: &s.carts,
+            orders: &s.orders,
+            order_number_index: &s.order_number_index,
+            promotions: &s.promotions,
+            users: &s.users,
+            email_index: &s.email_index,
+            sessions: &s.sessions,
+            media_assets: &s.media_assets,
+            media_content_hash_index: &s.media_content_hash_index,
+            committed_tx_outcomes: &s.committed_tx_outcomes,
+            last_applied_seq: s.last_applied_seq,
+            compacted_seq: s.compacted_seq,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,12 +447,11 @@ impl LedgerWalEntry {
 
 enum WalWorkerMsg {
     Append {
-        entry: LedgerWalEntry,
+        entry: Box<LedgerWalEntry>,
         reply: mpsc::SyncSender<Result<(), FabricError>>,
     },
-    Compact {
-        snapshot: LedgerState,
-        reply: mpsc::SyncSender<Result<(), FabricError>>,
+    Barrier {
+        reply: mpsc::SyncSender<()>,
     },
     Shutdown,
 }
@@ -399,12 +472,173 @@ impl Drop for WalWorkerHandle {
     }
 }
 
+fn configured_compaction_threshold() -> usize {
+    std::env::var("DREAMBEES_WAL_COMPACTION_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WAL_COMPACTION_THRESHOLD)
+}
+
+fn configured_auto_compact_enabled() -> bool {
+    !matches!(
+        std::env::var("DREAMBEES_AUTO_COMPACT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn configured_min_free_disk_bytes() -> u64 {
+    std::env::var("DREAMBEES_MIN_FREE_DISK_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(DEFAULT_MIN_FREE_DISK_BYTES)
+}
+
+fn should_compress_snapshot(state: &LedgerState) -> bool {
+    match std::env::var("DREAMBEES_SNAPSHOT_COMPRESSION")
+        .unwrap_or_else(|_| "auto".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "none" | "plain" | "0" | "false" => false,
+        "gzip" | "gz" | "1" | "true" => true,
+        _ => {
+            state.media_assets.len() >= AUTO_GZIP_MEDIA_THRESHOLD
+                || state.products.len() >= 500
+                || state.orders.len() >= 500
+        }
+    }
+}
+
+fn is_gzip_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && magic == [0x1f, 0x8b]
+}
+
+/// Streams a `LedgerState` snapshot from disk (auto-detecting gzip vs plain JSON)
+/// using a 256 KiB buffer instead of reading multi-GB files into a single heap `String`.
+fn load_snapshot_streaming(path: &Path) -> Result<LedgerState, FabricError> {
+    let file = File::open(path)
+        .map_err(|e| FabricError::Internal(format!("failed to open ledger snapshot: {e}")))?;
+    let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+    let prefix = reader
+        .fill_buf()
+        .map_err(|e| FabricError::Internal(format!("failed to peek ledger snapshot: {e}")))?;
+    let gzip = prefix.len() >= 2 && prefix[0] == 0x1f && prefix[1] == 0x8b;
+
+    if gzip {
+        let decoder = GzDecoder::new(reader);
+        serde_json::from_reader(decoder)
+            .map_err(|e| FabricError::Internal(format!("corrupt gzip ledger snapshot JSON: {e}")))
+    } else {
+        serde_json::from_reader(reader)
+            .map_err(|e| FabricError::Internal(format!("corrupt ledger snapshot JSON: {e}")))
+    }
+}
+
+/// Streams a WAL JSONL file line-by-line, applying entries with `seq > state.last_applied_seq`
+/// and truncating any torn/corrupted tail in place without loading the whole file into RAM.
+fn replay_wal_streaming(
+    wal_path: &Path,
+    loaded_state: &mut LedgerState,
+) -> Result<(u64, u64, u64), FabricError> {
+    if !wal_path.exists() {
+        return Ok((0, 0, 0));
+    }
+    let file_len = fs::metadata(wal_path)
+        .map_err(|e| FabricError::Internal(format!("failed to stat WAL: {e}")))?
+        .len();
+    if file_len == 0 {
+        return Ok((0, 0, 0));
+    }
+
+    let mut replayed = 0u64;
+    let mut last_good_end = 0u64;
+    let mut offset = 0u64;
+
+    {
+        let file = File::open(wal_path)
+            .map_err(|e| FabricError::Internal(format!("failed to open ledger WAL: {e}")))?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| FabricError::Internal(format!("failed to read ledger WAL: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            let ended_with_nl = buf.ends_with(b"\n");
+            let Ok(line_str) = std::str::from_utf8(&buf) else {
+                // Invalid UTF-8 tail from mid-write crash
+                break;
+            };
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                if !ended_with_nl {
+                    break;
+                }
+                offset += n as u64;
+                last_good_end = offset;
+                continue;
+            }
+            if !ended_with_nl {
+                // Torn tail without trailing newline
+                break;
+            }
+            match serde_json::from_str::<LedgerWalEntry>(trimmed) {
+                Ok(entry) => {
+                    if entry.seq() > loaded_state.last_applied_seq {
+                        entry.apply(loaded_state);
+                        replayed += 1;
+                    }
+                    offset += n as u64;
+                    last_good_end = offset;
+                }
+                Err(_) => {
+                    // Torn/corrupted JSON tail
+                    break;
+                }
+            }
+            // Release oversized scratch buffer after huge batch lines
+            if buf.capacity() > 4 * 1024 * 1024 {
+                buf = Vec::with_capacity(64 * 1024);
+            }
+        }
+    }
+
+    let mut truncated_bytes = 0u64;
+    if last_good_end < file_len {
+        truncated_bytes = file_len - last_good_end;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(wal_path)
+            .map_err(|e| FabricError::Internal(format!("failed to open WAL for truncate: {e}")))?;
+        file.set_len(last_good_end)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| FabricError::Internal(format!("failed to truncate torn WAL tail: {e}")))?;
+    }
+
+    Ok((replayed, last_good_end, truncated_bytes))
+}
+
 #[derive(Clone)]
 pub struct D1Ledger {
     pub(crate) state: SharedState<LedgerState>,
     tx_lock: Arc<Mutex<()>>,
     next_seq: Arc<AtomicU64>,
     metrics: Arc<PersistenceMetrics>,
+    auto_compact: Arc<AtomicBool>,
     root_dir: Option<PathBuf>,
     wal_worker: Option<Arc<WalWorkerHandle>>,
     _dir_lock: Option<Arc<DiskFileLock>>,
@@ -427,9 +661,51 @@ impl D1Ledger {
             tx_lock: Arc::new(Mutex::new(())),
             next_seq: Arc::new(AtomicU64::new(1)),
             metrics,
+            auto_compact: Arc::new(AtomicBool::new(configured_auto_compact_enabled())),
             root_dir: None,
             wal_worker: None,
             _dir_lock: None,
+        }
+    }
+
+    /// Inspects on-disk D1 ledger files without loading the ledger state into RAM.
+    pub fn inspect_on_disk(root_dir: impl AsRef<Path>) -> LedgerDiskInspection {
+        let dir = root_dir.as_ref();
+        let snapshot_path = dir.join("ledger.snapshot.json");
+        let bak_path = dir.join("ledger.snapshot.json.bak");
+        let wal_path = dir.join("ledger.wal.jsonl");
+        let sealed_path = dir.join("ledger.wal.sealed.jsonl");
+
+        let orphan_temp_files = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|n| {
+                                n.starts_with('.')
+                                    && (n.contains(".tmp.") || n.contains(".baklink."))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+
+        LedgerDiskInspection {
+            ledger_dir: dir.display().to_string(),
+            snapshot_exists: snapshot_path.exists(),
+            snapshot_bytes: fs::metadata(&snapshot_path).map(|m| m.len()).unwrap_or(0),
+            snapshot_compressed: snapshot_path.exists() && is_gzip_file(&snapshot_path),
+            backup_exists: bak_path.exists(),
+            backup_bytes: fs::metadata(&bak_path).map(|m| m.len()).unwrap_or(0),
+            wal_exists: wal_path.exists(),
+            wal_bytes: fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            sealed_wal_exists: sealed_path.exists(),
+            sealed_wal_bytes: fs::metadata(&sealed_path).map(|m| m.len()).unwrap_or(0),
+            orphan_temp_files,
+            disk_free_bytes: disk_free_bytes(dir),
         }
     }
 
@@ -439,6 +715,10 @@ impl D1Ledger {
             .map_err(|e| FabricError::BadRequest(format!("failed to create ledger dir: {e}")))?;
         let dir_lock = Arc::new(acquire_lock_at(&dir.join("ledger.lock"), 5_000)?);
 
+        // We hold the exclusive OS-level flock on `ledger.lock`, so any `.tmp.*` or `.baklink.*`
+        // files in this directory are guaranteed orphaned from a prior interrupted process.
+        let _ = cleanup_stale_temp_files(&dir, Duration::ZERO);
+
         let metrics = Arc::new(PersistenceMetrics::default());
         metrics
             .queue_cap
@@ -446,33 +726,29 @@ impl D1Ledger {
 
         let snapshot_path = dir.join("ledger.snapshot.json");
         let snapshot_bak_path = dir.join("ledger.snapshot.json.bak");
+        let sealed_wal_path = dir.join("ledger.wal.sealed.jsonl");
         let wal_path = dir.join("ledger.wal.jsonl");
 
         let mut loaded_state = if snapshot_path.exists() {
-            match fs::read_to_string(&snapshot_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<LedgerState>(&raw).ok())
-            {
-                Some(s) => s,
-                None if snapshot_bak_path.exists() => {
-                    let raw_bak = fs::read_to_string(&snapshot_bak_path).map_err(|e| {
-                        FabricError::Internal(format!("failed to read backup ledger snapshot: {e}"))
-                    })?;
-                    serde_json::from_str::<LedgerState>(&raw_bak).map_err(|e| {
-                        FabricError::Internal(format!("corrupt backup ledger snapshot JSON: {e}"))
-                    })?
-                }
-                None => {
-                    return Err(FabricError::Internal(
-                        "corrupt ledger snapshot JSON and no valid backup".to_string(),
-                    ));
+            match load_snapshot_streaming(&snapshot_path) {
+                Ok(s) => s,
+                Err(_) if snapshot_bak_path.exists() => load_snapshot_streaming(&snapshot_bak_path)
+                    .map_err(|e| {
+                        FabricError::Internal(format!("corrupt backup ledger snapshot: {e}"))
+                    })?,
+                Err(e) => {
+                    return Err(FabricError::Internal(format!(
+                        "corrupt ledger snapshot JSON and no valid backup: {e}"
+                    )));
                 }
             }
+        } else if snapshot_bak_path.exists() {
+            load_snapshot_streaming(&snapshot_bak_path)?
         } else {
             LedgerState::default()
         };
 
-        // Rebuild transient indexes if missing
+        // Rebuild transient lookup indexes if missing
         for (id, order) in &loaded_state.orders {
             loaded_state
                 .order_number_index
@@ -485,93 +761,70 @@ impl D1Ledger {
                 .entry(user.email.to_ascii_lowercase())
                 .or_insert_with(|| id.clone());
         }
-
-        // Replay WAL with torn-tail truncation recovery
-        let mut replayed = 0u64;
-        if wal_path.exists() {
-            let bytes = fs::read(&wal_path)
-                .map_err(|e| FabricError::Internal(format!("failed to read ledger WAL: {e}")))?;
-            let valid_utf8_len = match std::str::from_utf8(&bytes) {
-                Ok(_) => bytes.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            let text = std::str::from_utf8(&bytes[..valid_utf8_len]).unwrap_or("");
-            let mut last_good_end = 0usize;
-            let mut offset = 0usize;
-
-            for line in text.split_inclusive('\n') {
-                let line_len = line.len();
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    offset += line_len;
-                    last_good_end = offset;
-                    continue;
-                }
-                if !line.ends_with('\n') {
-                    // Torn tail without trailing newline
-                    break;
-                }
-                match serde_json::from_str::<LedgerWalEntry>(trimmed) {
-                    Ok(entry) => {
-                        if entry.seq() > loaded_state.last_applied_seq {
-                            entry.apply(&mut loaded_state);
-                            replayed += 1;
-                        }
-                        offset += line_len;
-                        last_good_end = offset;
-                    }
-                    Err(_) => {
-                        // Torn/corrupted JSON tail
-                        break;
-                    }
-                }
+        for (id, asset) in &loaded_state.media_assets {
+            if let Some(ref hash) = asset.file_metadata.content_hash {
+                loaded_state
+                    .media_content_hash_index
+                    .entry(hash.clone())
+                    .or_insert_with(|| id.clone());
             }
-
-            if last_good_end < bytes.len() {
-                let torn = (bytes.len() - last_good_end) as u64;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&wal_path)
-                    .map_err(|e| {
-                        FabricError::Internal(format!("failed to open WAL for truncate: {e}"))
-                    })?;
-                file.set_len(last_good_end as u64)
-                    .and_then(|_| file.sync_all())
-                    .map_err(|e| {
-                        FabricError::Internal(format!("failed to truncate torn WAL tail: {e}"))
-                    })?;
-                metrics
-                    .truncated_torn_tail_bytes
-                    .store(torn, Ordering::Relaxed);
-            }
-            metrics
-                .wal_bytes
-                .store(last_good_end as u64, Ordering::Relaxed);
-            metrics.wal_records.store(replayed, Ordering::Relaxed);
         }
 
-        metrics.replayed_records.store(replayed, Ordering::Relaxed);
+        // Replay sealed WAL first (if a previous process crashed mid-compaction), then live WAL.
+        let (sealed_replayed, sealed_bytes, sealed_torn) =
+            replay_wal_streaming(&sealed_wal_path, &mut loaded_state)?;
+        if sealed_wal_path.exists() && sealed_replayed == 0 {
+            // Snapshot already contains everything in the sealed WAL; clean it up safely.
+            let _ = fs::remove_file(&sealed_wal_path);
+            fsync_dir(&dir);
+        }
+
+        let (live_replayed, live_bytes, live_torn) =
+            replay_wal_streaming(&wal_path, &mut loaded_state)?;
+
+        let total_replayed = sealed_replayed + live_replayed;
+        let total_torn = sealed_torn + live_torn;
+        let total_wal_bytes = if sealed_wal_path.exists() {
+            sealed_bytes + live_bytes
+        } else {
+            live_bytes
+        };
+
+        metrics
+            .truncated_torn_tail_bytes
+            .store(total_torn, Ordering::Relaxed);
+        metrics.wal_bytes.store(total_wal_bytes, Ordering::Relaxed);
+        metrics.wal_records.store(total_replayed, Ordering::Relaxed);
+        metrics
+            .replayed_records
+            .store(total_replayed, Ordering::Relaxed);
+
         let start_seq = loaded_state.last_applied_seq.saturating_add(1);
         metrics
             .authoritative_seq
             .store(loaded_state.last_applied_seq, Ordering::Relaxed);
 
-        let worker = Self::spawn_wal_worker(wal_path, snapshot_path, Arc::clone(&metrics))?;
+        let worker = Self::spawn_wal_worker(wal_path, Arc::clone(&metrics))?;
 
         Ok(Self {
             state: SharedState::new(loaded_state),
             tx_lock: Arc::new(Mutex::new(())),
             next_seq: Arc::new(AtomicU64::new(start_seq)),
             metrics,
+            auto_compact: Arc::new(AtomicBool::new(configured_auto_compact_enabled())),
             root_dir: Some(dir),
             wal_worker: Some(Arc::new(worker)),
             _dir_lock: Some(dir_lock),
         })
     }
 
+    /// Toggles automatic mid-stream compaction (useful for bulk shard ingestion that compacts once at end).
+    pub fn set_auto_compact(&self, enabled: bool) {
+        self.auto_compact.store(enabled, Ordering::Relaxed);
+    }
+
     fn spawn_wal_worker(
         wal_path: PathBuf,
-        snapshot_path: PathBuf,
         metrics: Arc<PersistenceMetrics>,
     ) -> Result<WalWorkerHandle, FabricError> {
         let (tx, rx) = mpsc::sync_channel::<WalWorkerMsg>(DEFAULT_WAL_QUEUE_CAP);
@@ -592,17 +845,8 @@ impl D1Ledger {
                             }
                             let _ = reply.send(res);
                         }
-                        WalWorkerMsg::Compact { snapshot, reply } => {
-                            let res = Self::compact_snapshot(
-                                &wal_path,
-                                &snapshot_path,
-                                &snapshot,
-                                &metrics,
-                            );
-                            if res.is_err() {
-                                metrics.worker_errors.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let _ = reply.send(res);
+                        WalWorkerMsg::Barrier { reply } => {
+                            let _ = reply.send(());
                         }
                         WalWorkerMsg::Shutdown => break,
                     }
@@ -651,69 +895,205 @@ impl D1Ledger {
         Ok(())
     }
 
-    fn compact_snapshot(
-        wal_path: &Path,
-        snapshot_path: &Path,
-        snapshot: &LedgerState,
-        metrics: &PersistenceMetrics,
-    ) -> Result<(), FabricError> {
-        metrics
+    /// Streams the live `LedgerState` snapshot directly to disk with ZERO cloning of `media_assets`
+    /// and ZERO multi-GB `Vec<u8>` allocations, using crash-safe WAL segment sealing and atomic
+    /// hard-link `.bak` rotation. Caller MUST hold `self.tx_lock`.
+    fn compact_locked(&self) -> Result<(), FabricError> {
+        let (Some(ref dir), Some(ref worker)) = (&self.root_dir, &self.wal_worker) else {
+            return Ok(());
+        };
+
+        if self
+            .metrics
             .compaction_in_progress
-            .store(true, Ordering::Relaxed);
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        struct CompactionReset<'a>(&'a AtomicBool);
+        impl Drop for CompactionReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = CompactionReset(&self.metrics.compaction_in_progress);
         let t0 = Instant::now();
-        let mut pruned = snapshot.clone();
-        let now = chrono::Utc::now();
-        pruned.sessions.retain(|_, s| s.expires_at > now);
-        pruned
-            .carts
-            .retain(|_, c| !c.items.is_empty() || c.promo_code.is_some());
-        if pruned.committed_tx_outcomes.len() > 20_000 {
-            let excess = pruned.committed_tx_outcomes.len() - 20_000;
-            let keys: Vec<String> = pruned
-                .committed_tx_outcomes
-                .keys()
-                .take(excess)
-                .cloned()
-                .collect();
-            for k in keys {
-                pruned.committed_tx_outcomes.remove(&k);
+
+        // Preflight free disk space so compaction never exhausts the volume mid-write.
+        let min_free = configured_min_free_disk_bytes();
+        if min_free > 0 {
+            if let Some(avail) = disk_free_bytes(dir) {
+                if avail < min_free {
+                    return Err(FabricError::Internal(format!(
+                        "insufficient free disk space for compaction: {} MiB available, {} MiB required",
+                        avail / (1024 * 1024),
+                        min_free / (1024 * 1024)
+                    )));
+                }
             }
         }
-        let bytes = serde_json::to_vec_pretty(&pruned)
-            .map_err(|e| FabricError::Internal(format!("failed to serialize snapshot: {e}")))?;
-        let bak_path = snapshot_path.with_extension("json.bak");
-        if snapshot_path.exists() {
-            let _ = fs::copy(snapshot_path, &bak_path);
-        }
-        let res = atomic_write_file(snapshot_path, &bytes).and_then(|_| {
-            if wal_path.exists() {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(wal_path)
-                    .map_err(|e| FabricError::Internal(format!("failed to truncate WAL: {e}")))?;
-                file.set_len(0).and_then(|_| file.sync_all()).map_err(|e| {
-                    FabricError::Internal(format!("failed to sync truncated WAL: {e}"))
+
+        // 1. Drain WAL worker so every committed WAL entry up to `last_applied_seq` is flushed.
+        let (barrier_tx, barrier_rx) = mpsc::sync_channel(1);
+        worker
+            .tx
+            .send(WalWorkerMsg::Barrier { reply: barrier_tx })
+            .map_err(|_| FabricError::Internal("WAL worker unavailable".to_string()))?;
+        barrier_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| FabricError::Internal("WAL barrier timed out".to_string()))?;
+
+        let snapshot_path = dir.join("ledger.snapshot.json");
+        let snapshot_bak_path = dir.join("ledger.snapshot.json.bak");
+        let wal_path = dir.join("ledger.wal.jsonl");
+        let sealed_wal_path = dir.join("ledger.wal.sealed.jsonl");
+
+        // 2. Seal active WAL segment so any crash before snapshot completion preserves every record.
+        if wal_path.exists() && fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0 {
+            if sealed_wal_path.exists() {
+                // Append active WAL onto existing sealed WAL (from an earlier interrupted compaction).
+                let mut dst = OpenOptions::new()
+                    .append(true)
+                    .open(&sealed_wal_path)
+                    .map_err(|e| {
+                        FabricError::Internal(format!("failed to open sealed WAL for merge: {e}"))
+                    })?;
+                let mut src = File::open(&wal_path).map_err(|e| {
+                    FabricError::Internal(format!("failed to open WAL for merge: {e}"))
                 })?;
+                std::io::copy(&mut src, &mut dst).map_err(|e| {
+                    FabricError::Internal(format!("failed to merge WAL into sealed segment: {e}"))
+                })?;
+                dst.sync_all().map_err(|e| {
+                    FabricError::Internal(format!("failed to fsync sealed WAL: {e}"))
+                })?;
+                let trunc = OpenOptions::new()
+                    .write(true)
+                    .open(&wal_path)
+                    .map_err(|e| {
+                        FabricError::Internal(format!("failed to open WAL for reset: {e}"))
+                    })?;
+                trunc
+                    .set_len(0)
+                    .and_then(|_| trunc.sync_all())
+                    .map_err(|e| {
+                        FabricError::Internal(format!("failed to reset merged WAL: {e}"))
+                    })?;
+            } else {
+                fs::rename(&wal_path, &sealed_wal_path)
+                    .map_err(|e| FabricError::Internal(format!("failed to seal WAL: {e}")))?;
+                fsync_dir(dir);
             }
-            metrics.wal_records.store(0, Ordering::Relaxed);
-            metrics.wal_bytes.store(0, Ordering::Relaxed);
-            metrics.compactions.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        });
-        metrics
+        }
+
+        // 3. Prune expired transient maps in-place (microseconds; media_assets untouched & uncloned).
+        {
+            let mut guard = self.state.write();
+            let now = chrono::Utc::now();
+            guard.sessions.retain(|_, s| s.expires_at > now);
+            guard
+                .carts
+                .retain(|_, c| !c.items.is_empty() || c.promo_code.is_some());
+            if guard.committed_tx_outcomes.len() > 20_000 {
+                let excess = guard.committed_tx_outcomes.len() - 20_000;
+                let keys: Vec<String> = guard
+                    .committed_tx_outcomes
+                    .keys()
+                    .take(excess)
+                    .cloned()
+                    .collect();
+                for k in keys {
+                    guard.committed_tx_outcomes.remove(&k);
+                }
+            }
+            guard.compacted_seq = guard.last_applied_seq;
+        }
+
+        // 4. Stream SnapshotView<'a> directly to temp file under shared read lock (readers stay unblocked!).
+        let tmp_path = dir.join(format!(
+            ".ledger.snapshot.json.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+        {
+            let guard = self.state.read();
+            let compress = should_compress_snapshot(&guard);
+            let view = SnapshotView::from(&*guard);
+
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    FabricError::Internal(format!("failed to create snapshot temp file: {e}"))
+                })?;
+            let buf_writer = BufWriter::with_capacity(STREAM_BUF_BYTES, file);
+
+            let inner_file = if compress {
+                let mut gz = GzEncoder::new(buf_writer, Compression::fast());
+                serde_json::to_writer(&mut gz, &view).map_err(|e| {
+                    FabricError::Internal(format!("failed to stream gzip snapshot: {e}"))
+                })?;
+                let mut bw = gz.finish().map_err(|e| {
+                    FabricError::Internal(format!("failed to finish gzip snapshot: {e}"))
+                })?;
+                bw.flush().map_err(|e| {
+                    FabricError::Internal(format!("failed to flush gzip snapshot: {e}"))
+                })?;
+                bw.into_inner().map_err(|e| {
+                    FabricError::Internal(format!("failed to extract gzip snapshot file: {e}"))
+                })?
+            } else {
+                let mut bw = buf_writer;
+                serde_json::to_writer(&mut bw, &view).map_err(|e| {
+                    FabricError::Internal(format!("failed to stream snapshot JSON: {e}"))
+                })?;
+                bw.flush().map_err(|e| {
+                    FabricError::Internal(format!("failed to flush snapshot JSON: {e}"))
+                })?;
+                bw.into_inner().map_err(|e| {
+                    FabricError::Internal(format!("failed to extract snapshot file: {e}"))
+                })?
+            };
+
+            inner_file.sync_all().map_err(|e| {
+                FabricError::Internal(format!("failed to fsync snapshot file: {e}"))
+            })?;
+        }
+
+        // 5. Atomically rotate previous snapshot -> .bak (O(1) hard-link + rename), then promote new snapshot.
+        atomic_backup_existing(&snapshot_path, &snapshot_bak_path)?;
+        fs::rename(&tmp_path, &snapshot_path)
+            .map_err(|e| FabricError::Internal(format!("failed to rename snapshot: {e}")))?;
+        tmp_guard.disarm();
+        fsync_dir(dir);
+
+        // 6. Snapshot is now durable on disk; safely remove sealed WAL segment.
+        if sealed_wal_path.exists() {
+            fs::remove_file(&sealed_wal_path).map_err(|e| {
+                FabricError::Internal(format!("failed to remove sealed WAL after compact: {e}"))
+            })?;
+            fsync_dir(dir);
+        }
+
+        self.metrics.wal_records.store(0, Ordering::Relaxed);
+        self.metrics.wal_bytes.store(0, Ordering::Relaxed);
+        self.metrics.compactions.fetch_add(1, Ordering::Relaxed);
+        self.metrics
             .compaction_us_total
             .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-        metrics
-            .compaction_in_progress
-            .store(false, Ordering::Relaxed);
-        res
+        Ok(())
     }
 
     /// Executes a validated, durable ledger transaction:
     /// 1. Acquires `tx_lock` for serialized write validation.
     /// 2. Runs `plan(&LedgerState)` under `state.read()` to validate and build `(LedgerWalEntry, T)`.
     /// 3. Commits `LedgerWalEntry` durably to the WAL worker (append + fsync).
-    /// 4. Applies the entry to `state.write()` and triggers compaction if threshold reached.
+    /// 4. Applies the entry to `state.write()` and runs zero-clone compaction when threshold is reached.
     pub fn commit<F, T>(&self, plan: F) -> Result<T, FabricError>
     where
         F: FnOnce(&LedgerState, u64) -> Result<(LedgerWalEntry, T), FabricError>,
@@ -733,7 +1113,7 @@ impl D1Ledger {
         if let Some(ref worker) = self.wal_worker {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             let msg = WalWorkerMsg::Append {
-                entry: entry.clone(),
+                entry: Box::new(entry.clone()),
                 reply: reply_tx,
             };
             match worker.tx.try_send(msg) {
@@ -762,20 +1142,21 @@ impl D1Ledger {
                 })??;
         }
 
-        let maybe_snapshot = {
+        let should_compact = {
             let mut guard = self.state.write();
             entry.apply(&mut guard);
-            if self.wal_worker.is_some()
-                && !self.metrics.compaction_in_progress.load(Ordering::Relaxed)
+            self.wal_worker.is_some()
+                && self.auto_compact.load(Ordering::Relaxed)
+                && !self.metrics.compaction_in_progress.load(Ordering::Acquire)
                 && self.metrics.wal_records.load(Ordering::Relaxed)
-                    >= DEFAULT_WAL_COMPACTION_THRESHOLD as u64
-            {
-                guard.compacted_seq = guard.last_applied_seq;
-                Some(guard.clone())
-            } else {
-                None
-            }
+                    >= configured_compaction_threshold() as u64
         };
+
+        // Run zero-clone streaming compaction while tx_lock ensures strict WAL segment ordering
+        // (readers remain completely unblocked during streaming via state.read()).
+        if should_compact && self.compact_locked().is_err() {
+            self.metrics.worker_errors.fetch_add(1, Ordering::Relaxed);
+        }
 
         drop(_tx_guard);
 
@@ -797,15 +1178,6 @@ impl D1Ledger {
             .ewma_commit_us
             .store(new_ewma, Ordering::Relaxed);
 
-        // Trigger non-blocking background compaction outside tx_lock
-        if let (Some(worker), Some(snapshot)) = (&self.wal_worker, maybe_snapshot) {
-            let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
-            let _ = worker.tx.try_send(WalWorkerMsg::Compact {
-                snapshot,
-                reply: reply_tx,
-            });
-        }
-
         Ok(output)
     }
 
@@ -818,34 +1190,19 @@ impl D1Ledger {
     }
 
     pub fn force_compact(&self) -> Result<(), FabricError> {
-        let Some(ref worker) = self.wal_worker else {
+        if self.wal_worker.is_none() {
             return Ok(());
-        };
+        }
         let _tx_guard = self
             .tx_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = {
-            let mut guard = self.state.write();
-            guard.compacted_seq = guard.last_applied_seq;
-            guard.clone()
-        };
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        worker
-            .tx
-            .send(WalWorkerMsg::Compact {
-                snapshot,
-                reply: reply_tx,
-            })
-            .map_err(|_| FabricError::Internal("WAL worker unavailable".to_string()))?;
-        reply_rx
-            .recv_timeout(Duration::from_millis(30_000))
-            .map_err(|_| FabricError::Internal("compaction timed out".to_string()))?
+        self.compact_locked()
     }
 
     pub fn persistence_stats(&self) -> PersistenceStats {
         let mode = if self.root_dir.is_some() {
-            "wal_and_snapshot_fsync"
+            "wal_and_streaming_snapshot_fsync"
         } else {
             "in_memory"
         };

@@ -4,9 +4,13 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 use dreambees_omega::domain::lookup::parse_mage_url;
-use dreambees_omega::domain::{EvalCase, UpsertMediaAssetRequest};
+use dreambees_omega::domain::{EvalCase, ShardedBackupManifest, UpsertMediaAssetRequest};
+use dreambees_omega::ledger::D1Ledger;
+use dreambees_omega::plumbing::crypto::sha256_hex;
+use dreambees_omega::storage::R2ObjectStore;
 use dreambees_omega::{api::build_router, build_lookup_kernel, build_store_service};
 use serde::Deserialize;
 
@@ -52,6 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut limit: usize = 10;
     let mut eval_k: usize = 5;
     let mut no_compact = false;
+    let mut do_compact = false;
+    let mut verify_shards = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -62,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | "lookup-ingest-shards"
             | "lookup-backup-shards"
             | "lookup-restore-shards"
+            | "lookup-compact"
+            | "lookup-doctor"
             | "lookup-recover"
             | "lookup-query"
             | "lookup-eval"
@@ -94,6 +102,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--no-compact" => {
                 no_compact = true;
+            }
+            "--compact" => {
+                do_compact = true;
+            }
+            "--verify-shards" => {
+                verify_shards = true;
             }
             other => {
                 positional.push(other.to_string());
@@ -258,19 +272,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("lookup-ingest-shards") => {
             if positional.is_empty() {
-                return Err("usage: lookup-ingest-shards <shards_dir> [shards_dir2 ...]".into());
+                return Err(
+                    "usage: lookup-ingest-shards <shards_dir> [shards_dir2 ...] [--compact]".into(),
+                );
             }
             let kernel = build_lookup_kernel(data_dir.as_deref())?;
+            // Prevent mid-loop compaction storms during bulk ingestion; compact once at end if requested.
+            kernel.set_auto_compact(false);
             let mut total_submitted = 0usize;
             let mut ingested_count = 0usize;
             let mut deduplicated_count = 0usize;
             let mut failed_count = 0usize;
+            let mut shards_processed = 0usize;
             for dir in &positional {
-                let report = kernel.ingest_sharded_jsonb_dir(std::path::Path::new(dir))?;
-                total_submitted += report.total_submitted;
-                ingested_count += report.ingested_count;
-                deduplicated_count += report.deduplicated_count;
-                failed_count += report.failed_count;
+                let summary = kernel.ingest_sharded_jsonb_dir_summary(std::path::Path::new(dir))?;
+                total_submitted += summary.total_submitted;
+                ingested_count += summary.ingested_count;
+                deduplicated_count += summary.deduplicated_count;
+                failed_count += summary.failed_count;
+                shards_processed += summary.shards_processed;
+            }
+            let mut compacted = false;
+            if do_compact && !no_compact {
+                kernel.backup_compact()?;
+                compacted = true;
             }
             println!(
                 "{}",
@@ -279,8 +304,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "ingested_count": ingested_count,
                     "deduplicated_count": deduplicated_count,
                     "failed_count": failed_count,
-                    "dirs_processed": positional.len()
+                    "shards_processed": shards_processed,
+                    "dirs_processed": positional.len(),
+                    "compacted": compacted
                 })
+            );
+            return Ok(());
+        }
+        Some("lookup-compact") => {
+            let root_dir = data_dir
+                .as_deref()
+                .ok_or("lookup-compact requires a disk-backed --data-dir")?;
+            let d1_dir = root_dir.join("d1");
+            let t0 = Instant::now();
+            let before = D1Ledger::inspect_on_disk(&d1_dir);
+            let ledger = D1Ledger::open(&d1_dir)?;
+            let assets_before = ledger.read_state(|s| s.media_assets.len());
+            ledger.force_compact()?;
+            let stats = ledger.persistence_stats();
+            drop(ledger);
+            let after = D1Ledger::inspect_on_disk(&d1_dir);
+            let bytes_before = before.snapshot_bytes
+                + before.backup_bytes
+                + before.wal_bytes
+                + before.sealed_wal_bytes;
+            let bytes_after = after.snapshot_bytes
+                + after.backup_bytes
+                + after.wal_bytes
+                + after.sealed_wal_bytes;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "ok",
+                    "media_assets": assets_before,
+                    "authoritative_seq": stats.authoritative_seq,
+                    "replayed_records": stats.replayed_records,
+                    "truncated_torn_tail_bytes": stats.truncated_torn_tail_bytes,
+                    "bytes_before": bytes_before,
+                    "bytes_after": bytes_after,
+                    "reclaimed_bytes": bytes_before.saturating_sub(bytes_after),
+                    "elapsed_secs": (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+                    "before": before,
+                    "after": after
+                })
+            );
+            return Ok(());
+        }
+        Some("lookup-doctor") => {
+            let root_dir = data_dir
+                .as_deref()
+                .ok_or("lookup-doctor requires a disk-backed --data-dir")?;
+            let d1_dir = root_dir.join("d1");
+            let r2_dir = root_dir.join("r2");
+            let d1 = D1Ledger::inspect_on_disk(&d1_dir);
+            let r2_manifest_path = r2_dir.join("lookup").join("shards").join("manifest.json");
+            let mut r2_status = serde_json::json!({
+                "manifest_exists": r2_manifest_path.exists(),
+                "verified_shards": 0,
+                "corrupt_shards": [],
+                "missing_shards": []
+            });
+            if r2_manifest_path.exists() {
+                if let Ok(raw) = fs::read(&r2_manifest_path) {
+                    if let Ok(manifest) = serde_json::from_slice::<ShardedBackupManifest>(&raw) {
+                        let mut verified = 0usize;
+                        let mut corrupt: Vec<String> = Vec::new();
+                        let mut missing: Vec<String> = Vec::new();
+                        if verify_shards {
+                            let r2 = R2ObjectStore::open_with_cache_limit(&r2_dir, 0)?;
+                            for desc in &manifest.shards {
+                                match r2.get_bytes(&desc.r2_key)? {
+                                    Some(bytes) => {
+                                        if sha256_hex(&bytes) == desc.sha256 {
+                                            verified += 1;
+                                        } else {
+                                            corrupt.push(desc.r2_key.clone());
+                                        }
+                                    }
+                                    None => missing.push(desc.r2_key.clone()),
+                                }
+                            }
+                        }
+                        r2_status = serde_json::json!({
+                            "manifest_exists": true,
+                            "shard_count": manifest.shard_count,
+                            "total_records": manifest.total_records,
+                            "total_bytes": manifest.total_bytes,
+                            "total_raw_bytes": manifest.total_raw_bytes,
+                            "verified": verify_shards,
+                            "verified_shards": verified,
+                            "corrupt_shards": corrupt,
+                            "missing_shards": missing
+                        });
+                    }
+                }
+            }
+            let healthy = d1.orphan_temp_files == 0
+                && !d1.sealed_wal_exists
+                && r2_status["corrupt_shards"]
+                    .as_array()
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true)
+                && r2_status["missing_shards"]
+                    .as_array()
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "healthy": healthy,
+                    "d1": d1,
+                    "r2": r2_status
+                }))?
             );
             return Ok(());
         }

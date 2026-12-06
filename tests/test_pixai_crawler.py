@@ -426,6 +426,52 @@ class TestPixaiCrawler(unittest.TestCase):
             self.assertTrue((out_dir / "checkpoint.json").exists())
             self.assertTrue((out_dir / "seen_ids.txt").exists())
 
+    def test_graphql_wave_normalization_and_tack_id_harvesting(self) -> None:
+        import threading
+        from unittest.mock import patch
+        from pixai_crawler.graphql_wave import normalize_graphql_artwork, process_single_tag
+
+        tag_ids: dict[str, str] = {}
+        lock = threading.Lock()
+        node = {
+            "id": "99001",
+            "prompts": "moonlit shrine",
+            "tacks": [
+                {"id": "111", "codeName": "shrine"},
+                {"id": "222", "codeName": "moonlight"},
+            ],
+            "media": {"publicUrl": "https://images-ng.pixai.art/gi/orig/99001"},
+        }
+        norm = normalize_graphql_artwork(node, tag_ids=tag_ids, lock=lock)
+        self.assertIsNotNone(norm)
+        assert norm is not None
+        self.assertEqual(norm["tags"], ["shrine", "moonlight"])
+        self.assertEqual(tag_ids, {"shrine": "111", "moonlight": "222"})
+
+        with patch(
+            "pixai_crawler.graphql_wave.fetch_graphql_tag_page",
+            return_value=([node], None, False),
+        ) as mock_gql:
+            res = process_single_tag("shrine", tag_ids, lock, pages_per_tag=2, max_retries=1)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(len(res["items"]), 1)
+        mock_gql.assert_called_once()
+
+    def test_append_seen_and_decode_http_body_gzip(self) -> None:
+        import gzip
+        from pixai_crawler.graphql_wave import decode_http_body
+        from pixai_crawler.storage import append_seen
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            seen_path = Path(tmpdir) / "seen_ids.txt"
+            self.assertEqual(append_seen(seen_path, ["id_1", "id_2"]), 2)
+            self.assertEqual(append_seen(seen_path, ["id_3"]), 1)
+            self.assertEqual(load_seen(seen_path), {"id_1", "id_2", "id_3"})
+
+        raw_gz = gzip.compress(b'{"hello":"pixai"}')
+        self.assertEqual(decode_http_body(raw_gz, "gzip"), '{"hello":"pixai"}')
+        self.assertEqual(decode_http_body(b'{"plain":true}', ""), '{"plain":true}')
+
 
 if __name__ == "__main__":
     unittest.main()

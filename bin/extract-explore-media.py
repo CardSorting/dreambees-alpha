@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# [LAYER: UI]
 """Extract media directly from Mage.space /explore (featured + recent) into GLXB v1 JSONB shards."""
 
 import argparse

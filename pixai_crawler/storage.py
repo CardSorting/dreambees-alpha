@@ -136,3 +136,26 @@ def merge_seen(path: Path, new_ids: set[str]) -> set[str]:
             return merged
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def append_seen(path: Path, new_ids: set[str] | list[str]) -> int:
+    """Append only newly discovered IDs to seen_ids.txt under exclusive fcntl.flock (O(delta))."""
+    if not new_ids:
+        return 0
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    lines = [str(x).strip() for x in new_ids if str(x).strip()]
+    if not lines:
+        return 0
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    with lock_path.open("a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            with path.open("ab") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            return len(lines)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)

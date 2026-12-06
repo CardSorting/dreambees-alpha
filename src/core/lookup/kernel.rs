@@ -10,7 +10,7 @@ use crate::domain::{
     score_query_against_asset, seed_media_asset_record, CorpusStats, ExtractionStatus, FabricError,
     LookupMatch, LookupResponse, MageAssetTrace, MediaAssetRecord,
 };
-use crate::ledger::{D1Ledger, LedgerWalEntry};
+use crate::ledger::{D1Ledger, LedgerWalEntry, PersistenceStats};
 use crate::storage::R2ObjectStore;
 
 #[derive(Clone)]
@@ -22,6 +22,14 @@ pub struct GalxLookupKernel {
 impl GalxLookupKernel {
     pub fn new(ledger: D1Ledger, r2: R2ObjectStore) -> Self {
         Self { ledger, r2 }
+    }
+
+    pub fn set_auto_compact(&self, enabled: bool) {
+        self.ledger.set_auto_compact(enabled);
+    }
+
+    pub fn persistence_stats(&self) -> PersistenceStats {
+        self.ledger.persistence_stats()
     }
 
     /// Seeds the canonical `lookup.md` seed asset if the media inventory is empty.

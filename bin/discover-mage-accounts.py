@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# [LAYER: UI]
 """Hardened Mage.space /explore and /social account discoverer with HTTP retries and atomic state persistence."""
 
 import argparse
@@ -30,7 +31,7 @@ PAGE_LIMIT = 40
 crawl_mod = SourceFileLoader("crawl_mage", str(ROOT / "bin" / "crawl-mage-jsonb.py")).load_module()
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from autoroll.wave.storage import load_state, save_state
+from autoroll.wave.storage import WaveLock, WaveLockError, load_state, save_state
 
 
 def _post_rsc_action(url: str, action_id: str, payload: list, max_retries: int = 4) -> list:
@@ -276,62 +277,77 @@ def main():
     parser.add_argument("--max-pages", type=int, default=15)
     parser.add_argument("--delay-ms", type=int, default=100)
     parser.add_argument("--reset-cursor", action="store_true")
+    parser.add_argument(
+        "--skip-lock",
+        action="store_true",
+        help="Skip acquiring .wave.lock (only when caller already holds it)",
+    )
     args = parser.parse_args()
 
-    state = load_state(STATE_PATH)
-    state.setdefault("explore_cursors", {"recent": 0, "featured": 0})
-    state.setdefault("social_cursors", {"recent": 0, "recommended": 0})
+    def _run_discovery() -> dict:
+        state = load_state(STATE_PATH)
+        state.setdefault("explore_cursors", {"recent": 0, "featured": 0})
+        state.setdefault("social_cursors", {"recent": 0, "recommended": 0})
 
-    known_uids = {_normalize_key(str(a["uid"])) for a in state["accounts"] if a.get("uid")}
-    known_usernames = {_normalize_key(str(a["username"])) for a in state["accounts"] if a.get("username")}
-    known_profile_urls = {
-        _normalize_url(str(a["profile_url"])) for a in state["accounts"] if a.get("profile_url")
-    }
+        known_uids = {_normalize_key(str(a["uid"])) for a in state["accounts"] if a.get("uid")}
+        known_usernames = {_normalize_key(str(a["username"])) for a in state["accounts"] if a.get("username")}
+        known_profile_urls = {
+            _normalize_url(str(a["profile_url"])) for a in state["accounts"] if a.get("profile_url")
+        }
 
-    if args.source == "both":
-        sources = ["explore", "social"]
-    elif args.source == "all":
-        sources = ["explore", "social", "leaderboard"]
-    else:
-        sources = [args.source]
-
-    results = []
-    for src in sources:
-        if src == "leaderboard":
-            results.append(
-                _discover_leaderboard(
-                    delay_ms=args.delay_ms,
-                    state=state,
-                    known_uids=known_uids,
-                    known_usernames=known_usernames,
-                    known_profile_urls=known_profile_urls,
-                )
-            )
+        if args.source == "both":
+            sources = ["explore", "social"]
+        elif args.source == "all":
+            sources = ["explore", "social", "leaderboard"]
         else:
-            results.append(
-                _discover_source(
-                    source=src,
-                    order_by=args.order_by,
-                    max_pages=args.max_pages,
-                    delay_ms=args.delay_ms,
-                    reset_cursor=args.reset_cursor,
-                    state=state,
-                    known_uids=known_uids,
-                    known_usernames=known_usernames,
-                    known_profile_urls=known_profile_urls,
-                )
-            )
+            sources = [args.source]
 
-    save_state(STATE_PATH, state)
-    if len(results) == 1:
-        output = {**results[0], "total_known_accounts": len(state["accounts"])}
-    else:
-        output = {
+        results = []
+        for src in sources:
+            if src == "leaderboard":
+                results.append(
+                    _discover_leaderboard(
+                        delay_ms=args.delay_ms,
+                        state=state,
+                        known_uids=known_uids,
+                        known_usernames=known_usernames,
+                        known_profile_urls=known_profile_urls,
+                    )
+                )
+            else:
+                results.append(
+                    _discover_source(
+                        source=src,
+                        order_by=args.order_by,
+                        max_pages=args.max_pages,
+                        delay_ms=args.delay_ms,
+                        reset_cursor=args.reset_cursor,
+                        state=state,
+                        known_uids=known_uids,
+                        known_usernames=known_usernames,
+                        known_profile_urls=known_profile_urls,
+                    )
+                )
+
+        save_state(STATE_PATH, state)
+        if len(results) == 1:
+            return {**results[0], "total_known_accounts": len(state["accounts"])}
+        return {
             "source": args.source,
             "newly_discovered": sum(r["newly_discovered"] for r in results),
             "total_known_accounts": len(state["accounts"]),
             "results": results,
         }
+
+    if args.skip_lock:
+        output = _run_discovery()
+    else:
+        try:
+            with WaveLock(ROOT / "autoroll" / ".wave.lock", label="discover"):
+                output = _run_discovery()
+        except (WaveLockError, BlockingIOError) as exc:
+            print(json.dumps({"status": "locked", "error": str(exc)}))
+            sys.exit(2)
     print(json.dumps(output, indent=2))
 
 

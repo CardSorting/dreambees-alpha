@@ -94,6 +94,19 @@ python3 -m pixai_crawler.crawler \
   --out-dir .dreambees-local/pixai_shards/export
 ```
 
+### 6. Concurrent GraphQL Tag-Wave Recovery (`pixai_crawler.graphql_wave`)
+
+Crawls all tags in `<out-dir>/all_tags.json` concurrently via PixAI's `listArtworks` persisted GraphQL query over a thread-local HTTP/1.1 Keep-Alive + `gzip` connection pool, with dynamic `tackId` caching (`tag_ids.json`), O(delta) `append_seen` persistence, resumable wave checkpoints (`tag_wave_state.json`), and optional `--autoroll-ingest` into D1Ledger:
+
+```bash
+python3 -m pixai_crawler.graphql_wave \
+  --out-dir .dreambees-local/pixai_shards/recovered \
+  --wave-tags 500 \
+  --max-waves 0 \
+  --pages-per-tag 4 \
+  --workers 32
+```
+
 ---
 
 ## Investigating the USA vs. Japan Tag Issue (Without a Paid VPN)

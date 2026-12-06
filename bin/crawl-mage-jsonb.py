@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# [LAYER: UI]
 """Resumable, crash-safe Mage.space profile crawler writing GLXB v1 sharded JSONB files.
 
 Hardened with:
@@ -17,10 +18,12 @@ import random
 import signal
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 JSONB_MAGIC = b"GLXB"
@@ -37,13 +40,36 @@ def _handle_signal(_signum, _frame):
     _STOP_REQUESTED = True
 
 
+def _fsync_dir(directory: Path) -> None:
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def atomic_write_bytes(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    )
+    try:
+        with tmp.open("wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -390,7 +416,7 @@ def main():
                     "pages_fetched_this_run": 0,
                     "total_posts": total_posts,
                     "total_media": total_media,
-                    "skipped_duplicates": dedup_stats["skipped_duplicates"],
+                    "skipped_duplicates": 0,
                     "shards_written": shard_idx,
                     "completed": True,
                     "out_dir": str(out_dir),

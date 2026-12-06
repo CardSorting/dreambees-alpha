@@ -1,3 +1,4 @@
+<!-- [LAYER: UI] -->
 EGG, commissioning **HEAV3NS-CODE**. This is the actual engineering brief: reverse the existing media corpus, recover its traces, and make it searchable through GALX's pseudo-inference interface. Not a new image-generation pipeline. 😂
 
 # COMMISSION: DREAMBEES MEDIA TRACE RECOVERY & PSEUDO-INFERENCE INDEX

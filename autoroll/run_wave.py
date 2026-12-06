@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# [LAYER: UI]
 """Thin CLI entrypoint for the modular hardened wave runner (`autoroll.wave`)."""
 
 import sys

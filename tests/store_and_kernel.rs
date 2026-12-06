@@ -603,3 +603,143 @@ async fn cart_syncs_price_updates_and_duplicate_product_titles_get_unique_slugs(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cart2["subtotal_cents"].as_u64().unwrap(), 6000);
 }
+
+#[test]
+fn flock_disk_lock_enforces_mutual_exclusion_and_releases_on_drop() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lock_path = tmp.path().join("ledger.lock");
+
+    let guard = dreambees_omega::infrastructure::acquire_lock_at(&lock_path, 200)
+        .expect("acquire primary lock");
+    let contents = std::fs::read_to_string(&lock_path).expect("read lock metadata");
+    assert!(contents.contains("\"pid\""));
+
+    let err = dreambees_omega::infrastructure::acquire_lock_at(&lock_path, 150)
+        .err()
+        .expect("second lock should fail while held");
+    assert!(err.to_string().contains("timed out acquiring lock"));
+
+    drop(guard);
+    let _reacquired = dreambees_omega::infrastructure::acquire_lock_at(&lock_path, 200)
+        .expect("reacquire after drop");
+}
+
+#[test]
+fn gzip_streaming_snapshot_roundtrip_and_sealed_wal_crash_recovery() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let d1_dir = tmp.path().join("d1");
+
+    {
+        let ledger = D1Ledger::open(&d1_dir).expect("open ledger");
+        ledger.set_auto_compact(false);
+        let now = chrono::Utc::now();
+        let assets: Vec<dreambees_omega::domain::MediaAssetRecord> = (0..120)
+            .map(|i| {
+                let mut rec = dreambees_omega::domain::seed_media_asset_record(now);
+                rec.image_id = format!("img_{i:04}");
+                rec.creation_id = format!("creation_{i:04}");
+                rec.original_url = format!(
+                    "https://cdn3.mage.space/creations/creation_{i:04}/image/img_{i:04}.jpg"
+                );
+                rec.canonical_description = format!("Streaming gzip asset {i}");
+                rec
+            })
+            .collect();
+        ledger
+            .commit(|_, seq| {
+                Ok((
+                    dreambees_omega::ledger::LedgerWalEntry::UpsertMediaAssetBatch { seq, assets },
+                    (),
+                ))
+            })
+            .expect("commit batch");
+        ledger.force_compact().expect("compact gzip snapshot");
+    }
+
+    let inspection = D1Ledger::inspect_on_disk(&d1_dir);
+    assert!(inspection.snapshot_exists);
+    assert!(
+        inspection.snapshot_compressed,
+        "snapshot >= 100 media assets should auto-compress with gzip"
+    );
+    assert_eq!(inspection.orphan_temp_files, 0);
+
+    // Simulate crash leaving sealed WAL + live WAL + orphan temp file
+    let sealed_entry = dreambees_omega::ledger::LedgerWalEntry::UpdateStoreConfig {
+        seq: 500,
+        config: dreambees_omega::domain::StoreConfig {
+            store_name: "Sealed Recovery Store".to_string(),
+            ..Default::default()
+        },
+    };
+    let live_entry = dreambees_omega::ledger::LedgerWalEntry::UpdateStoreConfig {
+        seq: 501,
+        config: dreambees_omega::domain::StoreConfig {
+            store_name: "Live Recovery Store".to_string(),
+            ..Default::default()
+        },
+    };
+    std::fs::write(
+        d1_dir.join("ledger.wal.sealed.jsonl"),
+        format!("{}\n", serde_json::to_string(&sealed_entry).unwrap()),
+    )
+    .expect("write sealed wal");
+    std::fs::write(
+        d1_dir.join("ledger.wal.jsonl"),
+        format!("{}\n", serde_json::to_string(&live_entry).unwrap()),
+    )
+    .expect("write live wal");
+    std::fs::write(d1_dir.join(".ledger.snapshot.json.tmp.9999.dead"), b"junk")
+        .expect("write orphan temp");
+
+    let reopened = D1Ledger::open(&d1_dir).expect("reopen gzip + sealed wal");
+    assert_eq!(reopened.read_state(|s| s.media_assets.len()), 120);
+    assert_eq!(
+        reopened.read_state(|s| s.store_config.store_name.clone()),
+        "Live Recovery Store"
+    );
+    reopened.force_compact().expect("compact after recovery");
+
+    let after = D1Ledger::inspect_on_disk(&d1_dir);
+    assert_eq!(after.orphan_temp_files, 0);
+    assert!(!after.sealed_wal_exists);
+    assert_eq!(after.wal_bytes, 0);
+}
+
+#[test]
+fn r2_disk_backed_store_enforces_bounded_memory_cache() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let r2_dir = tmp.path().join("r2");
+
+    let r2 = dreambees_omega::storage::R2ObjectStore::open_with_cache_limit(&r2_dir, 1024)
+        .expect("open r2");
+    for i in 0..10 {
+        let payload = vec![i as u8; 512];
+        r2.put_bytes(&format!("shards/shard_{i:04}.bin"), &payload)
+            .expect("put");
+    }
+
+    assert_eq!(r2.object_count(), 10);
+    assert_eq!(r2.total_bytes(), 5120);
+    assert!(
+        r2.cached_bytes() <= 1024,
+        "cached_bytes {} must not exceed 1024-byte cap",
+        r2.cached_bytes()
+    );
+
+    // Reopen fresh: zero eager reads into RAM cache
+    let reopened = dreambees_omega::storage::R2ObjectStore::open_with_cache_limit(&r2_dir, 1024)
+        .expect("reopen r2");
+    assert_eq!(reopened.object_count(), 10);
+    assert_eq!(reopened.total_bytes(), 5120);
+    assert_eq!(reopened.cached_bytes(), 0);
+
+    for i in 0..10 {
+        let got = reopened
+            .get_bytes(&format!("shards/shard_{i:04}.bin"))
+            .expect("get")
+            .expect("present");
+        assert_eq!(got, vec![i as u8; 512]);
+        assert!(reopened.cached_bytes() <= 1024);
+    }
+}
