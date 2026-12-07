@@ -40,15 +40,9 @@ pub fn parse_mage_url(raw_url: &str) -> Result<MageAssetTrace, FabricError> {
         return parse_generic_cdn_trace(trimmed, host, path, &segments, "civitai", "webp", false);
     }
 
-    if host.eq_ignore_ascii_case("cdn.discordapp.com")
-        || host.eq_ignore_ascii_case("media.discordapp.net")
-    {
-        return parse_generic_cdn_trace(trimmed, host, path, &segments, "discord", "png", false);
-    }
-
     if !host_matches(host, "mage.space") {
         return Err(FabricError::BadRequest(format!(
-            "unsupported media host '{host}'; expected *.mage.space, *.pixai.art, ideogram.ai, *.civitai.com, or discordapp CDN"
+            "unsupported media host '{host}'; expected *.mage.space, *.pixai.art, ideogram.ai, or *.civitai.com"
         )));
     }
 
@@ -259,13 +253,9 @@ mod tests {
         assert_eq!(civ.image_id, "img_9");
         assert_eq!(civ.file_format, "jpeg");
 
-        let disc = parse_mage_url("https://cdn.discordapp.com/attachments/111/222/render.png")
-            .expect("discord");
-        assert_eq!(disc.cdn_host, "cdn.discordapp.com");
-        assert_eq!(disc.image_id, "render");
-        assert_eq!(disc.creation_id, "attachments-111-222");
-        assert_eq!(disc.file_format, "png");
-
+        assert!(
+            parse_mage_url("https://cdn.discordapp.com/attachments/111/222/render.png").is_err()
+        );
         assert!(parse_mage_url("https://evil-ideogram.ai/a/b.png").is_err());
         assert!(parse_mage_url("https://example.com/a/b.png").is_err());
     }

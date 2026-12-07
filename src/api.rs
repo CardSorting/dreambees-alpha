@@ -18,7 +18,7 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::core::StoreService;
+use crate::core::{PseudoInferenceRequest, StoreService};
 use crate::domain::{
     AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest, CheckoutCartRequest,
     CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError, FulfillOrderRequest,
@@ -154,6 +154,26 @@ pub fn build_router(store: StoreService) -> Router {
         .route(
             "/api/lookup/assets/:image_id",
             get(get_lookup_asset_handler),
+        )
+        // Embedded HEAV3NS-MICRO Zero-LLM Pseudo-Inference routes
+        .route("/api/micro/infer", post(micro_infer_handler))
+        .route(
+            "/api/micro/sessions",
+            get(micro_list_sessions_handler).post(micro_create_session_handler),
+        )
+        .route(
+            "/api/micro/sessions/:session_id",
+            get(micro_get_session_handler).delete(micro_delete_session_handler),
+        )
+        .route(
+            "/api/micro/weights/status",
+            get(micro_weights_status_handler),
+        )
+        .route("/api/micro/styles", get(micro_styles_handler))
+        .route("/api/micro/moods", get(micro_moods_handler))
+        .route(
+            "/api/micro/weights/rebuild",
+            post(micro_weights_rebuild_handler),
         )
         // Admin routes
         .route("/api/admin/store", put(admin_update_store_handler))
@@ -1013,5 +1033,103 @@ async fn admin_lookup_eval_handler(
     {
         Ok(report) => Json(report).into_response(),
         Err(e) => map_error(e),
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Embedded HEAV3NS-MICRO Zero-LLM Pseudo-Inference Handlers
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateMicroSessionReq {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RebuildWeightsReq {
+    max_shards: Option<usize>,
+    sync: Option<bool>,
+}
+
+async fn micro_infer_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PseudoInferenceRequest>,
+) -> Response {
+    match state.store.micro_engine().infer(req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_list_sessions_handler(State(state): State<AppState>) -> Response {
+    let sessions = state.store.micro_engine().list_sessions();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+async fn micro_create_session_handler(
+    State(state): State<AppState>,
+    body: Option<Json<CreateMicroSessionReq>>,
+) -> Response {
+    let title = body.and_then(|Json(b)| b.title);
+    let session = state.store.micro_engine().create_session(title);
+    (StatusCode::CREATED, Json(session)).into_response()
+}
+
+async fn micro_get_session_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.store.micro_engine().get_session(&session_id) {
+        Ok(session) => Json(session).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_delete_session_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match state.store.micro_engine().delete_session(&session_id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_weights_status_handler(State(state): State<AppState>) -> Response {
+    Json(state.store.micro_engine().weights_status()).into_response()
+}
+
+async fn micro_styles_handler(State(state): State<AppState>) -> Response {
+    let styles = state.store.micro_engine().available_styles();
+    Json(json!({ "styles": styles })).into_response()
+}
+
+async fn micro_moods_handler(State(state): State<AppState>) -> Response {
+    let moods = state.store.micro_engine().available_moods();
+    Json(json!({ "moods": moods })).into_response()
+}
+
+async fn micro_weights_rebuild_handler(
+    State(state): State<AppState>,
+    body: Option<Json<RebuildWeightsReq>>,
+) -> Response {
+    let max_shards = body.as_ref().and_then(|Json(b)| b.max_shards);
+    let sync = body.as_ref().and_then(|Json(b)| b.sync).unwrap_or(false);
+    if sync {
+        match state
+            .store
+            .micro_engine()
+            .rebuild_weights_sync(max_shards, true)
+        {
+            Ok(stats) => Json(json!({
+                "status": state.store.micro_engine().weights_status(),
+                "stats": stats
+            }))
+            .into_response(),
+            Err(e) => map_error(e),
+        }
+    } else {
+        let status = state.store.micro_engine().trigger_rebuild_async(max_shards);
+        (StatusCode::ACCEPTED, Json(status)).into_response()
     }
 }

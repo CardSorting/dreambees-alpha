@@ -71,6 +71,25 @@ pub fn normalize_prompt(input: &str) -> Vec<String> {
     tokens
 }
 
+/// Tokenizes a prompt into stemmed tokens **preserving exact positional order and repeats**
+/// so bigram adjacency ("oil lamp in an oil painting") and multi-clause negation guards
+/// ("no text, no anime") are never lost to deduplication.
+pub fn tokenize_positional(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for raw in input.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() || STOPWORDS.contains(&lower.as_str()) {
+            continue;
+        }
+        let stemmed = stem_token(&lower);
+        if stemmed.is_empty() || STOPWORDS.contains(&stemmed.as_str()) {
+            continue;
+        }
+        tokens.push(stemmed);
+    }
+    tokens
+}
+
 /// Maps visual terms and synonyms to canonical GALX retrieval concepts.
 pub fn canonicalize_concepts(tokens: &[String]) -> Vec<String> {
     let mut concepts = BTreeSet::new();

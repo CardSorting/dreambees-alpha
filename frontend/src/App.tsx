@@ -13,6 +13,7 @@ import { TrackOrderPage } from "./pages/TrackOrderPage";
 import { PageView } from "./pages/PageView";
 import { AccountPage } from "./pages/AccountPage";
 import { AdminPage } from "./pages/AdminPage";
+import { MicroStudioPage } from "./pages/MicroStudioPage";
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -52,21 +53,90 @@ export function App() {
     <ErrorBoundary>
       <BrowserRouter>
         <StoreProvider>
-          <Layout>
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/catalog" element={<CatalogPage />} />
-              <Route path="/product/:id" element={<ProductPage />} />
-              <Route path="/cart" element={<CartPage />} />
-              <Route path="/checkout" element={<CheckoutPage />} />
-              <Route path="/order-confirmation" element={<OrderConfirmationPage />} />
-              <Route path="/track-order" element={<TrackOrderPage />} />
-              <Route path="/pages/:slug" element={<PageView />} />
-              <Route path="/account" element={<AccountPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Layout>
+          <Routes>
+            <Route path="/" element={<MicroStudioPage />} />
+            <Route
+              path="/store"
+              element={
+                <Layout>
+                  <HomePage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/catalog"
+              element={
+                <Layout>
+                  <CatalogPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/product/:id"
+              element={
+                <Layout>
+                  <ProductPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/cart"
+              element={
+                <Layout>
+                  <CartPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/checkout"
+              element={
+                <Layout>
+                  <CheckoutPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/order-confirmation"
+              element={
+                <Layout>
+                  <OrderConfirmationPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/track-order"
+              element={
+                <Layout>
+                  <TrackOrderPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/pages/:slug"
+              element={
+                <Layout>
+                  <PageView />
+                </Layout>
+              }
+            />
+            <Route
+              path="/account"
+              element={
+                <Layout>
+                  <AccountPage />
+                </Layout>
+              }
+            />
+            <Route
+              path="/admin"
+              element={
+                <Layout>
+                  <AdminPage />
+                </Layout>
+              }
+            />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
         </StoreProvider>
       </BrowserRouter>
     </ErrorBoundary>

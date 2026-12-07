@@ -6,12 +6,17 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+use dreambees_omega::core::PseudoInferenceRequest;
 use dreambees_omega::domain::lookup::parse_mage_url;
 use dreambees_omega::domain::{EvalCase, ShardedBackupManifest, UpsertMediaAssetRequest};
+use dreambees_omega::infrastructure::PressBridge;
 use dreambees_omega::ledger::D1Ledger;
 use dreambees_omega::plumbing::crypto::sha256_hex;
 use dreambees_omega::storage::R2ObjectStore;
-use dreambees_omega::{api::build_router, build_lookup_kernel, build_store_service};
+use dreambees_omega::{
+    api::build_router, build_direct_shard_engine, build_lookup_kernel, build_store_service,
+    core::StoreService,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -58,11 +63,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut no_compact = false;
     let mut do_compact = false;
     let mut verify_shards = false;
+    let mut shard_only = std::env::var("DREAMBEES_SHARD_ONLY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut max_shards: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "serve"
+            | "train-weights"
+            | "mood-audit"
+            | "style-audit"
+            | "micro-infer"
             | "lookup-scan"
             | "lookup-ingest"
             | "lookup-ingest-shards"
@@ -108,6 +121,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--verify-shards" => {
                 verify_shards = true;
+            }
+            "--shard-only" => {
+                shard_only = true;
+            }
+            "--max-shards" if i + 1 < args.len() => {
+                max_shards = args[i + 1].parse().ok();
+                i += 1;
             }
             other => {
                 positional.push(other.to_string());
@@ -438,6 +458,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::json!({ "restored_records": restored }));
             return Ok(());
         }
+        Some("train-weights") => {
+            let started = Instant::now();
+            let engine = build_direct_shard_engine(data_dir.as_deref());
+            let stats = engine.rebuild_weights_sync(max_shards, true)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "runtime": "HEAV3NS-MICRO v1.0.3 (Zero-LLM Traditional ML)",
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "stats": stats
+                }))?
+            );
+            return Ok(());
+        }
+        Some("mood-audit") => {
+            let started = Instant::now();
+            let engine = build_direct_shard_engine(data_dir.as_deref());
+            let stats = engine.rebuild_weights_sync(max_shards, false)?;
+            let moods = engine.available_moods();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "model_version": stats.model_version,
+                    "total_docs": stats.total_docs,
+                    "total_shards_loaded": stats.total_shards_loaded,
+                    "moods": moods
+                }))?
+            );
+            return Ok(());
+        }
+        Some("style-audit") => {
+            let started = Instant::now();
+            let engine = build_direct_shard_engine(data_dir.as_deref());
+            let stats = engine.rebuild_weights_sync(max_shards, false)?;
+            let styles = engine.available_styles();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "model_version": stats.model_version,
+                    "total_docs": stats.total_docs,
+                    "total_shards_loaded": stats.total_shards_loaded,
+                    "styles": styles
+                }))?
+            );
+            return Ok(());
+        }
+        Some("micro-infer") => {
+            let prompt = positional.join(" ");
+            if prompt.trim().is_empty() {
+                return Err("usage: micro-infer <prompt> [--limit N] [--max-shards N]".into());
+            }
+            let engine = build_direct_shard_engine(data_dir.as_deref());
+            let _ = engine.rebuild_weights_sync(max_shards, false);
+            let resp = engine.infer(PseudoInferenceRequest {
+                prompt,
+                session_id: None,
+                limit: Some(limit),
+                deduplicate: Some(true),
+                diversity_lambda: Some(0.78),
+                refine_from_session: Some(false),
+                source_filter: None,
+                aspect_ratio: None,
+                style: None,
+                mood: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -451,11 +541,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "WARNING: DREAMBEES_ADMIN_PASSWORD is not set; using default dev admin password."
             );
         }
-        let store = build_store_service(data_dir.as_deref())?;
+        let store = if shard_only {
+            let ledger = D1Ledger::new();
+            let r2 = R2ObjectStore::new();
+            let press = PressBridge::new(r2.clone());
+            let service = StoreService::new_with_data_dir(ledger, r2, press, data_dir.clone());
+            service.seed_defaults_if_empty()?;
+            service
+        } else {
+            build_store_service(data_dir.as_deref())?
+        };
         let app = build_router(store);
         let addr = format!("{host}:{port}");
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        println!("Dreambees Omega listening on http://{addr}");
+        println!("Dreambees Omega × HEAV3NS-MICRO listening on http://{addr}");
         axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;

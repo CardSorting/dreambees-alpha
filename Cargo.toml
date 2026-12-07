@@ -23,6 +23,7 @@ thiserror = "1"
 parking_lot = "0.12"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 heav3ns-press = { path = "HEAV3NS-PRESS" }
+heav3ns-micro = { path = "HEAV3NS-MICRO" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

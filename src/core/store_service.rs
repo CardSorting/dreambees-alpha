@@ -34,19 +34,36 @@ pub struct StoreService {
     ledger: D1Ledger,
     r2: R2ObjectStore,
     press: PressBridge,
+    micro_engine: crate::core::PseudoInferenceEngine,
     cart_locks: std::sync::Arc<StripedLocks<128>>,
     login_failures: SharedState<HashMap<String, (u32, DateTime<Utc>)>>,
 }
 
 impl StoreService {
     pub fn new(ledger: D1Ledger, r2: R2ObjectStore, press: PressBridge) -> Self {
+        Self::new_with_data_dir(ledger, r2, press, None)
+    }
+
+    pub fn new_with_data_dir(
+        ledger: D1Ledger,
+        r2: R2ObjectStore,
+        press: PressBridge,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        let kernel = crate::core::GalxLookupKernel::new(ledger.clone(), r2.clone());
+        let micro_engine = crate::core::PseudoInferenceEngine::new(kernel, data_dir);
         Self {
             ledger,
             r2,
             press,
+            micro_engine,
             cart_locks: std::sync::Arc::new(StripedLocks::new()),
             login_failures: SharedState::default(),
         }
+    }
+
+    pub fn micro_engine(&self) -> &crate::core::PseudoInferenceEngine {
+        &self.micro_engine
     }
 
     pub fn persistence_stats(&self) -> PersistenceStats {
