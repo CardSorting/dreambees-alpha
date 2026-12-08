@@ -25,6 +25,7 @@ pub use sunburst_client::{
 };
 pub use vision_backbone::{
     pretrained_cosine, validate_pretrained_embedding, CrossModalBackboneStatus,
-    PretrainedImageEncoding, PretrainedSemanticLabel, PretrainedSemanticVision,
-    PretrainedVisionClient, VisionBackboneStatus,
+    CrossModalImageEmbedding, CrossModalTextEmbedding, PretrainedImageEncoding,
+    PretrainedSemanticLabel, PretrainedSemanticVision, PretrainedVisionClient,
+    VisionBackboneStatus,
 };

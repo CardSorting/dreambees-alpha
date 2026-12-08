@@ -16,17 +16,18 @@ use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
     build_composition_plan, calculate_sunburst_cost, compute_composition_diff,
     estimate_sunburst_image_input_tokens, estimate_sunburst_image_output_tokens,
-    evaluate_luna_escalation, merge_luna_advice_into_layers, parse_chat_directives,
-    verify_pixel_caption_alignment, AciComparativeEvalReport, AciDiscoveryEngine,
-    AciDiscoveryQuery, AciDiscoveryResult, AciRetrievalEvaluator, ComposedRetrievalEngine,
-    ComposedRetrievalRequest, ComposedRetrievalResult, CompositionLayerPatch, FabricError,
-    HybridExecutionMode, InvertedWeightIndex, LunaEscalationPolicy, MoodCollectionItem,
-    PixelCaptionAlignment, PixelVisualEncoder, PixelVisualEvidence, RelevanceFeedbackEntry,
-    RelevanceFeedbackKind, RgbImageFrame, ScoreBreakdown, SimilarImagesResult, StyleCollectionItem,
-    SunburstPricing, SunburstQuality, VisionBackbone, VisualUnderstandingExtractor,
-    VisualUnderstandingRecord, WeightIndexBuilder, WeightIndexStats, WeightModelConfig,
-    WeightedInferenceCandidate, WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport,
-    Zenith4AuditReport,
+    evaluate_luna_escalation, infer_spatial_target_zone, merge_luna_advice_into_layers,
+    parse_chat_directives, region_aware_learned_maxsim, verify_pixel_caption_alignment,
+    AciComparativeEvalReport, AciDiscoveryEngine, AciDiscoveryQuery, AciDiscoveryResult,
+    AciRetrievalEvaluator, ComposedRetrievalEngine, ComposedRetrievalRequest,
+    ComposedRetrievalResult, CompositionLayerPatch, CrossModalSpaceContract, FabricError,
+    HybridExecutionMode, InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch,
+    LunaEscalationPolicy, MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder,
+    PixelVisualEvidence, RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame,
+    ScoreBreakdown, SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing,
+    SunburstQuality, VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord,
+    WeightIndexBuilder, WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate,
+    WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
 };
 use crate::infrastructure::{
     build_weights_from_r2_shards, load_cached_weights, save_cached_weights, weight_cache_path,
@@ -156,6 +157,43 @@ pub struct HybridConfigUpdate {
     pub default_luna_policy: Option<LunaEscalationPolicy>,
 }
 
+/// Indexed image entry stored in the operational SigLIP 2 shared image-text space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedCrossModalAsset {
+    pub image_id: String,
+    pub label: String,
+    pub contract: CrossModalSpaceContract,
+    pub global_embedding: Vec<f32>,
+    pub regions: Vec<LearnedRegionEmbedding>,
+}
+
+/// Single ranked hit returned by `POST /api/micro/aci/cross-modal-search`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossModalSearchHit {
+    pub rank: usize,
+    pub image_id: String,
+    pub label: String,
+    pub global_cosine: f32,
+    pub region_maxsim: f32,
+    pub feedback_delta: f32,
+    pub final_score: f32,
+    pub best_region_match: Option<LearnedRegionMatch>,
+}
+
+/// Complete response from `POST /api/micro/aci/cross-modal-search`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossModalSearchResponse {
+    pub query: String,
+    pub session_id: Option<String>,
+    pub spatial_target: SpatialTargetZone,
+    pub contract: CrossModalSpaceContract,
+    pub query_cache_hit: bool,
+    pub query_encode_ms: u64,
+    pub total_indexed: usize,
+    pub session_feedback_applied: usize,
+    pub results: Vec<CrossModalSearchHit>,
+}
+
 /// Core orchestrator for reverse image prompting (pseudo-inference) and hybrid
 /// `gpt-image-2.6-sunburst` + `gpt-6-luna` + Traditional ML interactive compositions using
 /// embedded HEAV3NS-MICRO.
@@ -175,6 +213,7 @@ pub struct PseudoInferenceEngine {
     hybrid_telemetry: SharedState<HybridTelemetry>,
     luna_response_cache: SharedState<HashMap<String, crate::domain::LunaCreativeAdvice>>,
     feedback_log: SharedState<Vec<RelevanceFeedbackEntry>>,
+    cross_modal_index: SharedState<Vec<IndexedCrossModalAsset>>,
 }
 
 impl PseudoInferenceEngine {
@@ -201,6 +240,7 @@ impl PseudoInferenceEngine {
             hybrid_telemetry: SharedState::new(HybridTelemetry::default()),
             luna_response_cache: SharedState::new(HashMap::new()),
             feedback_log: SharedState::new(Vec::new()),
+            cross_modal_index: SharedState::new(Vec::new()),
         };
 
         if let Some(dir) = data_dir {
@@ -783,6 +823,183 @@ impl PseudoInferenceEngine {
                 .collect(),
             None => guard.clone(),
         }
+    }
+
+    /// Indexes a real image (base64 PNG/JPEG) into the operational SigLIP 2 shared image-text
+    /// & 5-region space (`POST /api/micro/aci/cross-modal-index`).
+    pub async fn aci_index_cross_modal_image(
+        &self,
+        image_id: String,
+        label: String,
+        image_base64: &str,
+    ) -> Result<(String, usize, usize, u64, bool, CrossModalSpaceContract), FabricError> {
+        let id = image_id.trim().to_string();
+        if id.is_empty() {
+            return Err(FabricError::BadRequest(
+                "image_id must not be empty".to_string(),
+            ));
+        }
+        let encoded = self
+            .vision_client
+            .embed_image_regions_cross_modal(image_base64)
+            .await?;
+        let dims = encoded.dimensions;
+        let region_count = encoded.regions.len();
+        let latency_ms = encoded.latency_ms;
+        let cache_hit = encoded.cache_hit;
+        let contract = encoded.contract.clone();
+
+        let asset = IndexedCrossModalAsset {
+            image_id: id.clone(),
+            label: label.trim().to_string(),
+            contract: encoded.contract,
+            global_embedding: encoded.embedding,
+            regions: encoded.regions,
+        };
+        {
+            let mut guard = self.cross_modal_index.write();
+            if let Some(existing) = guard.iter_mut().find(|a| a.image_id == id) {
+                *existing = asset;
+            } else {
+                guard.push(asset);
+            }
+        }
+        Ok((id, dims, region_count, latency_ms, cache_hit, contract))
+    }
+
+    /// Executes genuine cross-modal natural-language retrieval against indexed real images
+    /// using live SigLIP 2 (`POST /embed-text`), 5-region spatial `MaxSim`, strict
+    /// `CrossModalSpaceContract` validation, and session-isolated relevance feedback reranking.
+    pub async fn aci_cross_modal_search(
+        &self,
+        query: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<CrossModalSearchResponse, FabricError> {
+        let q_enc = self.vision_client.embed_text_cross_modal(query).await?;
+        let spatial_target = infer_spatial_target_zone(query);
+        let top_k = limit.clamp(1, 32);
+
+        let indexed = self.cross_modal_index.read().clone();
+        let total_indexed = indexed.len();
+
+        // Collect session-isolated feedback ONLY for this session (zero cross-session leak)
+        let session_fb: Vec<RelevanceFeedbackEntry> =
+            match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sid) => self
+                    .feedback_log
+                    .read()
+                    .iter()
+                    .filter(|f| f.session_id == sid)
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+
+        let query_region = vec![LearnedRegionEmbedding {
+            region_name: "text_query".to_string(),
+            bbox: [0.0, 0.0, 1.0, 1.0],
+            dimensions: q_enc.dimensions,
+            embedding: q_enc.embedding.clone(),
+            semantic_labels: Vec::new(),
+        }];
+
+        let mut scored: Vec<CrossModalSearchHit> = Vec::with_capacity(indexed.len());
+        for asset in &indexed {
+            // Strict contract check: never silently compare incompatible embedding spaces
+            if q_enc.contract.assert_compatible(&asset.contract).is_err() {
+                continue;
+            }
+            let mut dot = 0.0f64;
+            for (&a, &b) in q_enc.embedding.iter().zip(asset.global_embedding.iter()) {
+                dot += f64::from(a) * f64::from(b);
+            }
+            let global_cos = (dot as f32).clamp(-1.0, 1.0);
+
+            let (region_maxsim, matches) = if !asset.regions.is_empty() {
+                region_aware_learned_maxsim(&query_region, &asset.regions, spatial_target)?
+            } else {
+                (global_cos.max(0.0), Vec::new())
+            };
+
+            // Session-isolated feedback reranking delta
+            let mut fb_delta = 0.0f32;
+            for fb in &session_fb {
+                if fb.image_id == asset.image_id {
+                    match fb.kind {
+                        RelevanceFeedbackKind::Reject | RelevanceFeedbackKind::LessLikeThis => {
+                            fb_delta -= 0.25;
+                        }
+                        RelevanceFeedbackKind::Accept
+                        | RelevanceFeedbackKind::MoreLikeThis
+                        | RelevanceFeedbackKind::PreserveStyle => {
+                            fb_delta += 0.15;
+                        }
+                    }
+                } else if let Some(anchor) = indexed.iter().find(|a| a.image_id == fb.image_id) {
+                    let mut sim = 0.0f64;
+                    for (&x, &y) in asset
+                        .global_embedding
+                        .iter()
+                        .zip(anchor.global_embedding.iter())
+                    {
+                        sim += f64::from(x) * f64::from(y);
+                    }
+                    let sim_f = (sim as f32).clamp(0.0, 1.0);
+                    match fb.kind {
+                        RelevanceFeedbackKind::Accept
+                        | RelevanceFeedbackKind::MoreLikeThis
+                        | RelevanceFeedbackKind::PreserveStyle => {
+                            fb_delta += 0.10 * sim_f;
+                        }
+                        RelevanceFeedbackKind::Reject | RelevanceFeedbackKind::LessLikeThis => {
+                            fb_delta -= 0.08 * sim_f;
+                        }
+                    }
+                }
+            }
+
+            // Explicit fusion: when spatial target is specified, weight region MaxSim higher
+            let base_score = if spatial_target != SpatialTargetZone::Any {
+                0.45 * global_cos + 0.55 * region_maxsim
+            } else {
+                0.65 * global_cos + 0.35 * region_maxsim
+            };
+            let final_score = base_score + fb_delta;
+
+            scored.push(CrossModalSearchHit {
+                rank: 0,
+                image_id: asset.image_id.clone(),
+                label: asset.label.clone(),
+                global_cosine: (global_cos * 10_000.0).round() / 10_000.0,
+                region_maxsim: (region_maxsim * 10_000.0).round() / 10_000.0,
+                feedback_delta: (fb_delta * 10_000.0).round() / 10_000.0,
+                final_score: (final_score * 10_000.0).round() / 10_000.0,
+                best_region_match: matches.into_iter().next(),
+            });
+        }
+
+        scored.sort_by(|a, b| {
+            b.final_score
+                .total_cmp(&a.final_score)
+                .then_with(|| a.image_id.cmp(&b.image_id))
+        });
+        scored.truncate(top_k);
+        for (i, hit) in scored.iter_mut().enumerate() {
+            hit.rank = i + 1;
+        }
+
+        Ok(CrossModalSearchResponse {
+            query: query.trim().to_string(),
+            session_id: session_id.map(ToOwned::to_owned),
+            spatial_target,
+            contract: q_enc.contract,
+            query_cache_hit: q_enc.cache_hit,
+            query_encode_ms: q_enc.latency_ms,
+            total_indexed,
+            session_feedback_applied: session_fb.len(),
+            results: scored,
+        })
     }
 
     /// Runs ZENITH 5.0 Hybrid Pretrained (`apple-vision-featureprint-v2`) + RGB Pixel-Native

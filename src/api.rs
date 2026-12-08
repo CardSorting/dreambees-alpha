@@ -212,6 +212,14 @@ pub fn build_router(store: StoreService) -> Router {
             get(micro_aci_list_feedback_handler).post(micro_aci_record_feedback_handler),
         )
         .route(
+            "/api/micro/aci/cross-modal-index",
+            post(micro_aci_cross_modal_index_handler),
+        )
+        .route(
+            "/api/micro/aci/cross-modal-search",
+            post(micro_aci_cross_modal_search_handler),
+        )
+        .route(
             "/api/micro/aci/pixel-analyze",
             post(micro_aci_pixel_analyze_handler),
         )
@@ -1481,6 +1489,66 @@ async fn micro_aci_list_feedback_handler(
         .micro_engine()
         .list_relevance_feedback(q.session_id.as_deref());
     Json(json!({ "feedback": entries })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CrossModalIndexReq {
+    image_id: String,
+    #[serde(default)]
+    label: String,
+    image_base64: String,
+}
+
+#[derive(Deserialize)]
+struct CrossModalSearchReq {
+    query: String,
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn micro_aci_cross_modal_index_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CrossModalIndexReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_index_cross_modal_image(req.image_id, req.label, &req.image_base64)
+        .await
+    {
+        Ok((image_id, dimensions, regions_indexed, latency_ms, cache_hit, contract)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "image_id": image_id,
+                "dimensions": dimensions,
+                "regions_indexed": regions_indexed,
+                "latency_ms": latency_ms,
+                "cache_hit": cache_hit,
+                "contract": contract,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_cross_modal_search_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CrossModalSearchReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_cross_modal_search(
+            &req.query,
+            req.session_id.as_deref(),
+            req.limit.unwrap_or(10),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
 }
 
 #[derive(Deserialize)]

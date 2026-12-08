@@ -73,6 +73,43 @@ pub struct PretrainedImageEncoding {
     pub latency_ms: u64,
 }
 
+/// Validated SigLIP 2 text embedding returned by `POST {ACI_VISION_ENDPOINT}/embed-text`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossModalTextEmbedding {
+    pub dimensions: usize,
+    pub embedding: Vec<f32>,
+    pub contract: CrossModalSpaceContract,
+    pub cache_hit: bool,
+    pub latency_ms: u64,
+}
+
+/// Validated SigLIP 2 global + 5-region image embeddings returned by `POST {ACI_VISION_ENDPOINT}/embed-image-regions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossModalImageEmbedding {
+    pub dimensions: usize,
+    pub embedding: Vec<f32>,
+    pub regions: Vec<LearnedRegionEmbedding>,
+    pub contract: CrossModalSpaceContract,
+    pub cache_hit: bool,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSidecarTextResp {
+    dimensions: usize,
+    embedding: Vec<f32>,
+    contract: CrossModalSpaceContract,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSidecarImageRegionsResp {
+    dimensions: usize,
+    embedding: Vec<f32>,
+    #[serde(default)]
+    regions: Vec<LearnedRegionEmbedding>,
+    contract: CrossModalSpaceContract,
+}
+
 /// Formal ZENITH 6.0 Cross-Modal & Region-Aware Backbone Status (`GET /api/micro/aci/cross-modal-status`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossModalBackboneStatus {
@@ -167,6 +204,8 @@ pub struct PretrainedVisionClient {
     apple_vision_bin: Option<PathBuf>,
     sidecar_endpoint: Option<String>,
     cache: SharedState<HashMap<String, PretrainedImageEncoding>>,
+    text_cache: SharedState<HashMap<String, CrossModalTextEmbedding>>,
+    cm_image_cache: SharedState<HashMap<String, CrossModalImageEmbedding>>,
 }
 
 impl Default for PretrainedVisionClient {
@@ -196,6 +235,8 @@ impl PretrainedVisionClient {
             apple_vision_bin,
             sidecar_endpoint,
             cache: SharedState::default(),
+            text_cache: SharedState::default(),
+            cm_image_cache: SharedState::default(),
         }
     }
 
@@ -441,6 +482,149 @@ impl PretrainedVisionClient {
         }
 
         Ok(encoded)
+    }
+
+    /// Encodes a natural-language query into the shared SigLIP 2 image-text space via
+    /// `POST {ACI_VISION_ENDPOINT}/embed-text` with 15s timeout, numerical validation, and caching.
+    pub async fn embed_text_cross_modal(
+        &self,
+        text: &str,
+    ) -> Result<CrossModalTextEmbedding, FabricError> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Err(FabricError::BadRequest(
+                "query text must not be empty".to_string(),
+            ));
+        }
+        let endpoint = self.sidecar_endpoint.as_deref().ok_or_else(|| {
+            FabricError::BadRequest(
+                "ACI_VISION_ENDPOINT is not configured (start tools/aci_siglip2_sidecar.py)"
+                    .to_string(),
+            )
+        })?;
+        let started = Instant::now();
+        let cache_key = format!("siglip2-text:{endpoint}:{}", sha256_hex(clean.as_bytes()));
+        if let Some(mut cached) = self.text_cache.read().get(&cache_key).cloned() {
+            cached.cache_hit = true;
+            cached.latency_ms = started.elapsed().as_millis() as u64;
+            return Ok(cached);
+        }
+
+        let resp = self
+            .http
+            .post(format!("{endpoint}/embed-text"))
+            .timeout(Duration::from_secs(15))
+            .json(&json!({ "text": clean }))
+            .send()
+            .await
+            .map_err(|e| FabricError::Internal(format!("SigLIP 2 /embed-text failed: {e}")))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| FabricError::Internal(format!("SigLIP 2 read failed: {e}")))?;
+        if !status.is_success() {
+            return Err(FabricError::Internal(format!(
+                "SigLIP 2 /embed-text HTTP {status}: {body}"
+            )));
+        }
+
+        let raw: RawSidecarTextResp = serde_json::from_str(&body)
+            .map_err(|e| FabricError::Internal(format!("invalid SigLIP 2 text JSON: {e}")))?;
+        validate_pretrained_embedding(&raw.embedding, raw.dimensions)?;
+
+        let result = CrossModalTextEmbedding {
+            dimensions: raw.dimensions,
+            embedding: raw.embedding,
+            contract: raw.contract,
+            cache_hit: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+        {
+            let mut guard = self.text_cache.write();
+            if guard.len() >= MAX_VISION_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(cache_key, result.clone());
+        }
+        Ok(result)
+    }
+
+    /// Encodes raw image bytes (base64 PNG/JPEG) into BOTH global AND 5 localized spatial
+    /// region embeddings in the shared SigLIP 2 image-text space via `POST {ACI_VISION_ENDPOINT}/embed-image-regions`.
+    pub async fn embed_image_regions_cross_modal(
+        &self,
+        image_base64: &str,
+    ) -> Result<CrossModalImageEmbedding, FabricError> {
+        let trimmed = image_base64.trim();
+        if trimmed.is_empty() {
+            return Err(FabricError::BadRequest(
+                "image_base64 must not be empty".to_string(),
+            ));
+        }
+        let endpoint = self.sidecar_endpoint.as_deref().ok_or_else(|| {
+            FabricError::BadRequest(
+                "ACI_VISION_ENDPOINT is not configured (start tools/aci_siglip2_sidecar.py)"
+                    .to_string(),
+            )
+        })?;
+        let started = Instant::now();
+        let cache_key = format!(
+            "siglip2-img-reg:{endpoint}:{}",
+            sha256_hex(trimmed.as_bytes())
+        );
+        if let Some(mut cached) = self.cm_image_cache.read().get(&cache_key).cloned() {
+            cached.cache_hit = true;
+            cached.latency_ms = started.elapsed().as_millis() as u64;
+            return Ok(cached);
+        }
+
+        let resp = self
+            .http
+            .post(format!("{endpoint}/embed-image-regions"))
+            .timeout(Duration::from_secs(25))
+            .json(&json!({ "image_base64": trimmed }))
+            .send()
+            .await
+            .map_err(|e| {
+                FabricError::Internal(format!("SigLIP 2 /embed-image-regions failed: {e}"))
+            })?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| FabricError::Internal(format!("SigLIP 2 read failed: {e}")))?;
+        if !status.is_success() {
+            return Err(FabricError::Internal(format!(
+                "SigLIP 2 /embed-image-regions HTTP {status}: {body}"
+            )));
+        }
+
+        let raw: RawSidecarImageRegionsResp = serde_json::from_str(&body)
+            .map_err(|e| FabricError::Internal(format!("invalid SigLIP 2 image JSON: {e}")))?;
+        validate_pretrained_embedding(&raw.embedding, raw.dimensions)?;
+        for r in &raw.regions {
+            validate_pretrained_embedding(&r.embedding, r.dimensions)?;
+        }
+
+        let result = CrossModalImageEmbedding {
+            dimensions: raw.dimensions,
+            embedding: raw.embedding,
+            regions: raw.regions,
+            contract: raw.contract,
+            cache_hit: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+        {
+            let mut guard = self.cm_image_cache.write();
+            if guard.len() >= MAX_VISION_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(cache_key, result.clone());
+        }
+        Ok(result)
     }
 
     /// Calls OpenAI-compatible `/v1/responses` with a real base64 PNG `input_image` block
