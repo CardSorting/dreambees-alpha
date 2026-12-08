@@ -18,13 +18,13 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::core::{PseudoInferenceRequest, StoreService};
+use crate::core::{HybridComposeRequest, HybridConfigUpdate, PseudoInferenceRequest, StoreService};
 use crate::domain::{
-    AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest, CheckoutCartRequest,
-    CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError, FulfillOrderRequest,
-    LoginRequest, PublicUser, RegisterRequest, TransitionOrderRequest, UpdateCartItemRequest,
-    UpdateProductRequest, UpdateStoreConfigRequest, UpsertMediaAssetRequest, UpsertPageRequest,
-    UserRole, ValidatePromoRequest,
+    AciDiscoveryQuery, AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest,
+    CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError,
+    FulfillOrderRequest, LoginRequest, PublicUser, RegisterRequest, TransitionOrderRequest,
+    UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest, UpsertMediaAssetRequest,
+    UpsertPageRequest, UserRole, ValidatePromoRequest,
 };
 use crate::plumbing::sync::SlidingWindowRateLimiter;
 
@@ -155,15 +155,79 @@ pub fn build_router(store: StoreService) -> Router {
             "/api/lookup/assets/:image_id",
             get(get_lookup_asset_handler),
         )
-        // Embedded HEAV3NS-MICRO Zero-LLM Pseudo-Inference routes
+        // Embedded HEAV3NS-MICRO Zero-LLM Pseudo-Inference & Hybrid Sunburst routes
         .route("/api/micro/infer", post(micro_infer_handler))
+        .route(
+            "/api/micro/hybrid/compose",
+            post(micro_hybrid_compose_handler),
+        )
+        .route("/api/micro/hybrid/model", get(micro_hybrid_model_handler))
+        .route(
+            "/api/micro/hybrid/config",
+            post(micro_hybrid_config_handler),
+        )
+        .route(
+            "/api/micro/generated/:filename",
+            get(micro_generated_image_handler),
+        )
+        // GALX ACI Image Intelligence & Semantic Discovery routes
+        .route("/api/micro/aci/discover", post(micro_aci_discover_handler))
+        .route("/api/micro/aci/similar", post(micro_aci_similar_handler))
+        .route(
+            "/api/micro/aci/understand/:image_id",
+            get(micro_aci_understand_handler),
+        )
+        .route("/api/micro/aci/eval", get(micro_aci_eval_handler))
+        .route(
+            "/api/micro/aci/compose-retrieve",
+            post(micro_aci_compose_retrieve_handler),
+        )
+        .route("/api/micro/aci/ablation", get(micro_aci_ablation_handler))
+        .route(
+            "/api/micro/aci/zenith3-eval",
+            get(micro_aci_zenith3_eval_handler),
+        )
+        .route(
+            "/api/micro/aci/zenith4-eval",
+            get(micro_aci_zenith4_eval_handler),
+        )
+        .route(
+            "/api/micro/aci/vision-status",
+            get(micro_aci_vision_status_handler),
+        )
+        .route(
+            "/api/micro/aci/vision-encode",
+            post(micro_aci_vision_encode_handler),
+        )
+        .route(
+            "/api/micro/aci/cross-modal-status",
+            get(micro_aci_cross_modal_status_handler),
+        )
+        .route(
+            "/api/micro/aci/region-encode",
+            post(micro_aci_region_encode_handler),
+        )
+        .route(
+            "/api/micro/aci/feedback",
+            get(micro_aci_list_feedback_handler).post(micro_aci_record_feedback_handler),
+        )
+        .route(
+            "/api/micro/aci/pixel-analyze",
+            post(micro_aci_pixel_analyze_handler),
+        )
         .route(
             "/api/micro/sessions",
             get(micro_list_sessions_handler).post(micro_create_session_handler),
         )
         .route(
             "/api/micro/sessions/:session_id",
-            get(micro_get_session_handler).delete(micro_delete_session_handler),
+            get(micro_get_session_handler)
+                .patch(micro_rename_session_handler)
+                .delete(micro_delete_session_handler),
+        )
+        .route(
+            "/api/micro/sessions/:session_id/revert",
+            post(micro_revert_session_handler),
         )
         .route(
             "/api/micro/weights/status",
@@ -1085,6 +1149,46 @@ async fn micro_get_session_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct RenameMicroSessionReq {
+    title: String,
+}
+
+#[derive(Deserialize)]
+struct RevertMicroSessionReq {
+    turn_id: String,
+}
+
+async fn micro_rename_session_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<RenameMicroSessionReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .rename_session(&session_id, req.title)
+    {
+        Ok(session) => Json(session).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_revert_session_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<RevertMicroSessionReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .revert_session_to_turn(&session_id, &req.turn_id)
+    {
+        Ok(session) => Json(session).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
 async fn micro_delete_session_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -1131,5 +1235,276 @@ async fn micro_weights_rebuild_handler(
     } else {
         let status = state.store.micro_engine().trigger_rebuild_async(max_shards);
         (StatusCode::ACCEPTED, Json(status)).into_response()
+    }
+}
+
+async fn micro_hybrid_compose_handler(
+    State(state): State<AppState>,
+    Json(req): Json<HybridComposeRequest>,
+) -> Response {
+    match state.store.micro_engine().compose_hybrid(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_hybrid_model_handler(State(state): State<AppState>) -> Response {
+    Json(state.store.micro_engine().hybrid_model_info()).into_response()
+}
+
+async fn micro_hybrid_config_handler(
+    State(state): State<AppState>,
+    Json(req): Json<HybridConfigUpdate>,
+) -> Response {
+    Json(state.store.micro_engine().update_hybrid_config(req)).into_response()
+}
+
+async fn micro_generated_image_handler(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> Response {
+    match state.store.micro_engine().read_generated_png(&filename) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AciSimilarReq {
+    image_id: String,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AciEvalQuery {
+    k: Option<usize>,
+}
+
+async fn micro_aci_discover_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AciDiscoveryQuery>,
+) -> Response {
+    match state.store.micro_engine().aci_discover(&req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_similar_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AciSimilarReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_find_similar(&req.image_id, req.limit.unwrap_or(8))
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_understand_handler(
+    State(state): State<AppState>,
+    Path(image_id): Path<String>,
+) -> Response {
+    match state.store.micro_engine().aci_understand_image(&image_id) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_eval_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AciEvalQuery>,
+) -> Response {
+    Json(state.store.micro_engine().aci_run_eval(q.k.unwrap_or(3))).into_response()
+}
+
+async fn micro_aci_compose_retrieve_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::domain::ComposedRetrievalRequest>,
+) -> Response {
+    match state.store.micro_engine().aci_compose_retrieve(&req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_ablation_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AciEvalQuery>,
+) -> Response {
+    Json(
+        state
+            .store
+            .micro_engine()
+            .aci_run_ablation(q.k.unwrap_or(3)),
+    )
+    .into_response()
+}
+
+async fn micro_aci_zenith3_eval_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AciEvalQuery>,
+) -> Response {
+    Json(
+        state
+            .store
+            .micro_engine()
+            .aci_run_zenith3_eval(q.k.unwrap_or(3)),
+    )
+    .into_response()
+}
+
+async fn micro_aci_zenith4_eval_handler(
+    State(state): State<AppState>,
+    Query(q): Query<AciEvalQuery>,
+) -> Response {
+    Json(
+        state
+            .store
+            .micro_engine()
+            .aci_run_zenith4_audit(q.k.unwrap_or(3)),
+    )
+    .into_response()
+}
+
+async fn micro_aci_vision_status_handler(State(state): State<AppState>) -> Response {
+    Json(state.store.micro_engine().aci_vision_status()).into_response()
+}
+
+#[derive(Deserialize)]
+struct HybridVisionEncodeReq {
+    image_base64: String,
+    caption: Option<String>,
+}
+
+async fn micro_aci_vision_encode_handler(
+    State(state): State<AppState>,
+    Json(req): Json<HybridVisionEncodeReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_encode_hybrid_image(&req.image_base64, req.caption.as_deref())
+        .await
+    {
+        Ok((pretrained, pixel_evidence, caption_alignment, used_fallback, fallback_reason)) => {
+            Json(json!({
+                "pretrained": pretrained,
+                "pixel_evidence": pixel_evidence,
+                "caption_alignment": caption_alignment,
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+            }))
+            .into_response()
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_cross_modal_status_handler(State(state): State<AppState>) -> Response {
+    Json(state.store.micro_engine().aci_cross_modal_status()).into_response()
+}
+
+async fn micro_aci_region_encode_handler(
+    State(state): State<AppState>,
+    Json(req): Json<HybridVisionEncodeReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_encode_image_regions(&req.image_base64, req.caption.as_deref())
+        .await
+    {
+        Ok((pretrained, pixel_evidence, caption_alignment, used_fallback, fallback_reason)) => {
+            Json(json!({
+                "pretrained": pretrained,
+                "pixel_evidence": pixel_evidence,
+                "caption_alignment": caption_alignment,
+                "used_fallback": used_fallback,
+                "fallback_reason": fallback_reason,
+            }))
+            .into_response()
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecordFeedbackReq {
+    #[serde(default)]
+    session_id: String,
+    image_id: String,
+    kind: crate::domain::RelevanceFeedbackKind,
+    note: Option<String>,
+    #[serde(default)]
+    is_persistent_preference: bool,
+}
+
+#[derive(Deserialize)]
+struct ListFeedbackQuery {
+    session_id: Option<String>,
+}
+
+async fn micro_aci_record_feedback_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RecordFeedbackReq>,
+) -> Response {
+    match state.store.micro_engine().record_relevance_feedback(
+        req.session_id,
+        req.image_id,
+        req.kind,
+        req.note,
+        req.is_persistent_preference,
+    ) {
+        Ok(entry) => (StatusCode::CREATED, Json(entry)).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_aci_list_feedback_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ListFeedbackQuery>,
+) -> Response {
+    let entries = state
+        .store
+        .micro_engine()
+        .list_relevance_feedback(q.session_id.as_deref());
+    Json(json!({ "feedback": entries })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PixelAnalyzeReq {
+    png_base64: String,
+    caption: Option<String>,
+}
+
+async fn micro_aci_pixel_analyze_handler(
+    State(state): State<AppState>,
+    Json(req): Json<PixelAnalyzeReq>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .aci_analyze_png_pixels(&req.png_base64, req.caption.as_deref())
+    {
+        Ok((evidence, raw_patches, vista_merged_tokens, caption_alignment)) => Json(json!({
+            "evidence": evidence,
+            "raw_patch_count": raw_patches,
+            "vista_merged_token_count": vista_merged_tokens,
+            "caption_alignment": caption_alignment,
+        }))
+        .into_response(),
+        Err(e) => map_error(e),
     }
 }

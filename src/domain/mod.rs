@@ -3,8 +3,10 @@
 
 pub mod errors;
 pub mod lookup;
+pub mod ml;
 pub mod store;
 
 pub use errors::FabricError;
-pub use lookup::*;
+pub use lookup::{jsonb::*, mage_trace::*, types::*};
+pub use ml::*;
 pub use store::*;

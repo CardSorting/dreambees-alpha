@@ -16,8 +16,9 @@ use heav3ns_micro::{now_ms, EngineProgressPhase, EngineProgressStatus, Role, Ses
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    decode_jsonb_shard, normalize_prompt, FabricError, InvertedWeightIndex, MediaAssetRecord,
-    ShardedBackupManifest, WeightIndexBuilder, WeightModelConfig, WeightedInferenceCandidate,
+    decode_jsonb_shard, normalize_prompt, CompositionLayers, CreativeIntent, FabricError,
+    InvertedWeightIndex, LayerDelta, MediaAssetRecord, ShardedBackupManifest, TokenCostBreakdown,
+    WeightIndexBuilder, WeightModelConfig, WeightedInferenceCandidate,
     CURRENT_WEIGHT_MODEL_VERSION,
 };
 use crate::infrastructure::r2_coherence::atomic_write_file;
@@ -54,6 +55,30 @@ pub struct MicroInferenceTurn {
     pub hero: Option<WeightedInferenceCandidate>,
     pub alternatives: Vec<WeightedInferenceCandidate>,
     pub walkthrough: Vec<MicroTraceStep>,
+    #[serde(default)]
+    pub execution_backend: Option<String>,
+    #[serde(default)]
+    pub assistant_reply: Option<String>,
+    #[serde(default)]
+    pub composition: Option<CompositionLayers>,
+    #[serde(default)]
+    pub cost_breakdown: Option<TokenCostBreakdown>,
+    #[serde(default)]
+    pub refinement_suggestions: Vec<String>,
+    #[serde(default)]
+    pub creative_intent: Option<CreativeIntent>,
+    #[serde(default)]
+    pub composition_diff: Vec<LayerDelta>,
+    #[serde(default)]
+    pub learned_prompt_boosts: Vec<String>,
+    #[serde(default)]
+    pub corpus_density: Option<String>,
+    #[serde(default)]
+    pub llm_escalated: bool,
+    #[serde(default)]
+    pub llm_model: Option<String>,
+    #[serde(default)]
+    pub escalation_reason: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -108,16 +133,50 @@ impl MicroSession {
 }
 
 /// Manages embedded HEAV3NS-MICRO sessions, multi-turn deterministic prompt refinement,
-/// and structured walkthrough telemetry.
+/// atomic disk persistence, and structured walkthrough telemetry.
 #[derive(Clone, Default)]
 pub struct MicroRuntimeBridge {
     sessions: SharedState<HashMap<String, MicroSession>>,
+    persist_path: Option<PathBuf>,
 }
 
 impl MicroRuntimeBridge {
     pub fn new() -> Self {
         Self {
             sessions: SharedState::default(),
+            persist_path: None,
+        }
+    }
+
+    /// Creates a `MicroRuntimeBridge` backed by an atomic JSON file at `<data_dir>/r2/micro_sessions.json`
+    /// and hydrates any previously saved chat sessions on startup.
+    pub fn with_persistence(data_dir: Option<&Path>) -> Self {
+        let persist_path = data_dir.map(|d| d.join("r2").join("micro_sessions.json"));
+        let mut initial_sessions = HashMap::new();
+        if let Some(ref path) = persist_path {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(loaded) = serde_json::from_slice::<HashMap<String, MicroSession>>(&bytes)
+                {
+                    initial_sessions = loaded;
+                }
+            }
+        }
+        Self {
+            sessions: SharedState::new(initial_sessions),
+            persist_path,
+        }
+    }
+
+    fn flush_to_disk(&self) {
+        let Some(ref path) = self.persist_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let snapshot = self.sessions.read().clone();
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            let _ = atomic_write_file(path, &bytes);
         }
     }
 
@@ -135,14 +194,69 @@ impl MicroRuntimeBridge {
             session_fingerprint: fingerprint,
             messages: vec![SessionMessage::new(
                 Role::System,
-                "HEAV3NS-MICRO Zero-LLM Pseudo-Inference Runtime active (direct GLXB shard weights).",
+                "HEAV3NS-MICRO Hybrid Creative Assistant active (shard-trained Traditional ML + gpt-image-2.6-sunburst).",
             )],
             turns: Vec::new(),
             created_at: now,
             updated_at: now,
         };
         self.sessions.write().insert(session_id, session.clone());
+        self.flush_to_disk();
         session
+    }
+
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        new_title: String,
+    ) -> Result<MicroSession, FabricError> {
+        let cleaned = new_title.trim().to_string();
+        if cleaned.is_empty() {
+            return Err(FabricError::BadRequest(
+                "session title must not be empty".to_string(),
+            ));
+        }
+        let updated = {
+            let mut guard = self.sessions.write();
+            let session = guard.get_mut(session_id).ok_or_else(|| {
+                FabricError::NotFound(format!("micro session '{session_id}' not found"))
+            })?;
+            session.title = cleaned.chars().take(80).collect();
+            session.updated_at = Utc::now();
+            session.clone()
+        };
+        self.flush_to_disk();
+        Ok(updated)
+    }
+
+    /// Reverts a session back to a specific `turn_id` (inclusive), truncating later turns
+    /// so the user can cleanly branch creative directions from any point in history.
+    pub fn revert_to_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<MicroSession, FabricError> {
+        let updated = {
+            let mut guard = self.sessions.write();
+            let session = guard.get_mut(session_id).ok_or_else(|| {
+                FabricError::NotFound(format!("micro session '{session_id}' not found"))
+            })?;
+            let pos = session
+                .turns
+                .iter()
+                .position(|t| t.turn_id == turn_id)
+                .ok_or_else(|| FabricError::NotFound(format!("turn '{turn_id}' not found")))?;
+            session.turns.truncate(pos + 1);
+            // Keep system message + 2 messages (user + assistant) per remaining turn
+            let keep_msgs = 1 + (pos + 1) * 2;
+            if session.messages.len() > keep_msgs {
+                session.messages.truncate(keep_msgs);
+            }
+            session.updated_at = Utc::now();
+            session.clone()
+        };
+        self.flush_to_disk();
+        Ok(updated)
     }
 
     pub fn get_session(&self, session_id: &str) -> Option<MicroSession> {
@@ -161,7 +275,11 @@ impl MicroRuntimeBridge {
     }
 
     pub fn delete_session(&self, session_id: &str) -> bool {
-        self.sessions.write().remove(session_id).is_some()
+        let removed = self.sessions.write().remove(session_id).is_some();
+        if removed {
+            self.flush_to_disk();
+        }
+        removed
     }
 
     /// Computes decaying multi-turn refinement tokens from recent user prompts in a session
@@ -181,6 +299,51 @@ impl MicroRuntimeBridge {
             }
         }
         context.into_iter().collect()
+    }
+
+    /// Returns the most recent interactive `CompositionLayers` for a session, if any.
+    pub fn last_composition_layers(&self, session_id: &str) -> Option<CompositionLayers> {
+        let guard = self.sessions.read();
+        guard
+            .get(session_id)?
+            .turns
+            .iter()
+            .rev()
+            .find_map(|t| t.composition.clone())
+    }
+
+    /// Checks whether a given stable prefix hash was already sent in this session,
+    /// enabling `gpt-image-2.6-sunburst` cached-input token accounting.
+    pub fn has_seen_prefix_hash(&self, session_id: &str, prefix_hash: &str) -> bool {
+        let guard = self.sessions.read();
+        guard
+            .get(session_id)
+            .map(|s| {
+                s.turns.iter().any(|t| {
+                    t.cost_breakdown
+                        .as_ref()
+                        .map(|c| c.cache_prefix_hash == prefix_hash)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Checks whether a reference image URL was already passed in this session,
+    /// enabling `$1.00/1M` cached image-input pricing on follow-up iterations.
+    pub fn has_seen_reference_image(&self, session_id: &str, image_url: &str) -> bool {
+        let guard = self.sessions.read();
+        guard
+            .get(session_id)
+            .map(|s| {
+                s.turns.iter().any(|t| {
+                    t.composition
+                        .as_ref()
+                        .and_then(|c| c.reference_image_url.as_deref())
+                        == Some(image_url)
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// Records a completed pseudo-inference turn into the session's HEAV3NS-MICRO message stream.
@@ -230,7 +393,10 @@ impl MicroRuntimeBridge {
 
         session.turns.push(turn);
         session.updated_at = Utc::now();
-        Ok(session.clone())
+        let cloned = session.clone();
+        drop(guard);
+        self.flush_to_disk();
+        Ok(cloned)
     }
 
     /// Constructs a structured HEAV3NS-MICRO progress trace step using the embedded runtime enums.

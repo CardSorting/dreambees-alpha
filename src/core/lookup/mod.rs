@@ -9,5 +9,7 @@ pub mod sharded_backup;
 
 pub use kernel::GalxLookupKernel;
 pub use pseudo_inference::{
-    PseudoInferenceEngine, PseudoInferenceRequest, PseudoInferenceResponse, WeightEngineStatus,
+    HybridComposeRequest, HybridComposeResponse, HybridConfigUpdate, HybridModelInfo,
+    HybridTelemetry, PseudoInferenceEngine, PseudoInferenceRequest, PseudoInferenceResponse,
+    WeightEngineStatus,
 };

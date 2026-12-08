@@ -1,19 +1,12 @@
 // [LAYER: DOMAIN]
-//! GALX Lookup domain barrel: pure types, Mage.space trace parser,
-//! similarity kernel, and sharded JSONB framing.
+//! GALX Lookup domain barrel: pure asset records, Mage.space trace parser,
+//! and sharded JSONB framing. Re-exports `crate::domain::ml::*` for backward compatibility.
 
 pub mod jsonb;
 pub mod mage_trace;
-pub mod ml_weights;
-pub mod mood_classifier;
-pub mod similarity;
-pub mod style_classifier;
 pub mod types;
 
+pub use crate::domain::ml::*;
 pub use jsonb::*;
 pub use mage_trace::*;
-pub use ml_weights::*;
-pub use mood_classifier::*;
-pub use similarity::*;
-pub use style_classifier::*;
 pub use types::*;

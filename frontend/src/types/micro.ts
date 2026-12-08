@@ -46,6 +46,63 @@ export interface MicroTraceStep {
   timestamp_ms: number;
 }
 
+export type HybridExecutionMode = "hybrid" | "local_ml" | "sunburst";
+export type LunaEscalationPolicy = "auto" | "always" | "off";
+
+export type CreativeIntent =
+  | "new_scene"
+  | "refine_composition"
+  | "style_pivot"
+  | "variation"
+  | "negative_constraint"
+  | "advisory";
+
+export interface LayerDelta {
+  layer: string;
+  summary: string;
+}
+
+export interface SunburstPricing {
+  model: string;
+  image_input_per_million_usd: number;
+  image_output_per_million_usd: number;
+  image_cached_input_per_million_usd: number;
+  text_input_per_million_usd: number;
+  text_output_per_million_usd: number | null;
+  text_cached_input_per_million_usd: number;
+}
+
+export interface CompositionLayers {
+  subject: string;
+  environment: string;
+  lighting_mood: string;
+  style_medium: string;
+  camera_framing: string;
+  aspect_ratio: string;
+  negative_constraints: string[];
+  reference_image_url?: string | null;
+  reference_image_id?: string | null;
+  locked_layers?: string[];
+}
+
+export type CompositionLayerPatch = Partial<CompositionLayers>;
+
+export interface TokenCostBreakdown {
+  model: string;
+  executed_remote: boolean;
+  text_input_tokens: number;
+  text_cached_input_tokens: number;
+  image_input_tokens: number;
+  image_cached_input_tokens: number;
+  image_output_tokens: number;
+  text_cost_usd: number;
+  image_cost_usd: number;
+  total_cost_usd: number;
+  cache_savings_usd: number;
+  cache_hit_ratio: number;
+  cache_prefix_hash: string;
+}
+
 export interface MicroInferenceTurn {
   turn_id: string;
   prompt: string;
@@ -63,6 +120,18 @@ export interface MicroInferenceTurn {
   hero: WeightedInferenceCandidate | null;
   alternatives: WeightedInferenceCandidate[];
   walkthrough: MicroTraceStep[];
+  execution_backend?: string | null;
+  assistant_reply?: string | null;
+  composition?: CompositionLayers | null;
+  cost_breakdown?: TokenCostBreakdown | null;
+  refinement_suggestions?: string[];
+  creative_intent?: CreativeIntent | null;
+  composition_diff?: LayerDelta[];
+  learned_prompt_boosts?: string[];
+  corpus_density?: string | null;
+  llm_escalated?: boolean;
+  llm_model?: string | null;
+  escalation_reason?: string | null;
   created_at: string;
 }
 
@@ -124,6 +193,65 @@ export interface PseudoInferenceResponse {
   zero_llm: boolean;
   turn: MicroInferenceTurn;
   weights_state: string;
+}
+
+export interface HybridComposeRequest {
+  prompt: string;
+  session_id?: string;
+  mode?: HybridExecutionMode;
+  luna_policy?: LunaEscalationPolicy;
+  aspect_ratio?: string;
+  style?: string;
+  mood?: string;
+  quality?: "low" | "medium" | "high";
+  refine_from_session?: boolean;
+  use_reference_image?: boolean;
+  layers?: CompositionLayerPatch;
+  limit?: number;
+}
+
+export interface HybridComposeResponse {
+  session_id: string;
+  session_title: string;
+  session_fingerprint: string;
+  runtime: string;
+  model: string;
+  mode_requested: HybridExecutionMode;
+  executed_remote: boolean;
+  fallback_reason: string | null;
+  pricing: SunburstPricing;
+  turn: MicroInferenceTurn;
+}
+
+export interface HybridTelemetry {
+  total_turns: number;
+  remote_sunburst_turns: number;
+  local_ml_turns: number;
+  luna_escalated_turns: number;
+  ml_offloaded_turns: number;
+  ml_offload_pct: number;
+  cumulative_cost_usd: number;
+  cumulative_cache_savings_usd: number;
+}
+
+export interface HybridModelInfo {
+  runtime: string;
+  model: string;
+  luna_model: string;
+  base_url: string;
+  api_key_configured: boolean;
+  default_mode: HybridExecutionMode;
+  default_luna_policy: LunaEscalationPolicy;
+  pricing: SunburstPricing;
+  telemetry: HybridTelemetry;
+}
+
+export interface HybridConfigUpdate {
+  api_key?: string;
+  clear_api_key?: boolean;
+  base_url?: string;
+  default_mode?: HybridExecutionMode;
+  default_luna_policy?: LunaEscalationPolicy;
 }
 
 export interface WeightIndexStats {

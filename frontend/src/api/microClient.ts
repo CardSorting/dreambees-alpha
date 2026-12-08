@@ -1,5 +1,9 @@
 // [LAYER: UI]
 import type {
+  HybridComposeRequest,
+  HybridComposeResponse,
+  HybridConfigUpdate,
+  HybridModelInfo,
   MicroSession,
   MicroSessionSummary,
   MoodCollectionItem,
@@ -61,6 +65,21 @@ export const microApi = {
       method: "DELETE",
     }),
 
+  renameSession: (sessionId: string, title: string) =>
+    microFetch<MicroSession>(`/api/micro/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+
+  revertSession: (sessionId: string, turnId: string) =>
+    microFetch<MicroSession>(
+      `/api/micro/sessions/${encodeURIComponent(sessionId)}/revert`,
+      {
+        method: "POST",
+        body: JSON.stringify({ turn_id: turnId }),
+      },
+    ),
+
   weightsStatus: () =>
     microFetch<WeightEngineStatus>("/api/micro/weights/status"),
 
@@ -74,5 +93,21 @@ export const microApi = {
     microFetch<WeightEngineStatus>("/api/micro/weights/rebuild", {
       method: "POST",
       body: JSON.stringify(opts ?? {}),
+    }),
+
+  hybridCompose: (req: HybridComposeRequest, signal?: AbortSignal) =>
+    microFetch<HybridComposeResponse>("/api/micro/hybrid/compose", {
+      method: "POST",
+      body: JSON.stringify(req),
+      signal,
+    }),
+
+  hybridModelInfo: () =>
+    microFetch<HybridModelInfo>("/api/micro/hybrid/model"),
+
+  updateHybridConfig: (update: HybridConfigUpdate) =>
+    microFetch<HybridModelInfo>("/api/micro/hybrid/config", {
+      method: "POST",
+      body: JSON.stringify(update),
     }),
 };

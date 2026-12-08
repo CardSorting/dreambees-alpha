@@ -10,17 +10,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use heav3ns_micro::parser::levenshtein;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::lookup::mood_classifier::{
+use crate::domain::lookup::types::{ExtractionStatus, MediaAssetRecord};
+use crate::domain::ml::mood_classifier::{
     detect_query_moods, finalize_document_moods, score_mood_tokens, MOOD_CATALOG,
 };
-use crate::domain::lookup::similarity::{
-    canonicalize_concepts, normalize_prompt, tokenize_positional,
-};
-use crate::domain::lookup::style_classifier::{
+use crate::domain::ml::style_classifier::{
     detect_query_styles, finalize_document_styles, score_structured_style_tags, score_style_tokens,
     STYLE_CATALOG,
 };
-use crate::domain::lookup::types::{ExtractionStatus, MediaAssetRecord};
+use crate::domain::ml::text_processing::{
+    canonicalize_concepts, normalize_prompt, tokenize_positional,
+};
 use crate::domain::FabricError;
 use crate::plumbing::compression::{compress_winner_take_all, decompress_checked};
 

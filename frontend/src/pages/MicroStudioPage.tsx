@@ -1,6 +1,6 @@
 // [LAYER: UI]
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUp,
@@ -13,29 +13,51 @@ import {
   Image as ImageIcon,
   Keyboard,
   Layers,
+  Lock,
   MessageSquare,
   Palette,
   PanelLeft,
+  Pencil,
+  Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   ShieldCheck,
   Smile,
   Sparkles,
+  Square,
   Store,
   Trash2,
+  Unlock,
+  Wand2,
   X,
 } from "lucide-react";
 import { microApi } from "../api/microClient";
 import { NovaImageDialog, type LibraryImageEntry } from "../components/NovaImageDialog";
 import type {
+  CompositionLayerPatch,
+  CompositionLayers,
+  CreativeIntent,
+  HybridExecutionMode,
+  HybridModelInfo,
+  LunaEscalationPolicy,
   MicroSession,
   MicroSessionSummary,
   MoodCollectionItem,
   StyleCollectionItem,
   WeightEngineStatus,
 } from "../types/micro";
+
+const INTENT_LABELS: Record<CreativeIntent, string> = {
+  new_scene: "New Scene",
+  refine_composition: "Refinement",
+  style_pivot: "Style Pivot",
+  variation: "Variation",
+  negative_constraint: "Guardrail",
+  advisory: "Creative Advice",
+};
 
 const STORAGE_KEYS = {
   library: "dreambees_nova_library_v1",
@@ -111,11 +133,7 @@ const DEFAULT_SAVED_PROMPTS: SavedPrompt[] = [
   },
 ];
 
-const COUNT_OPTIONS = [
-  { value: 4, label: "4 images" },
-  { value: 6, label: "6 images" },
-  { value: 9, label: "9 images" },
-];
+const COUNT_OPTIONS = [1, 2] as const;
 
 type AspectRatioOption = {
   value: string;
@@ -222,8 +240,58 @@ function SafeArtwork({
   );
 }
 
+const ROUTE_FOR_PAGE: Record<NovaPage, string> = {
+  create: "/create",
+  chat: "/chat",
+  library: "/library",
+  prompts: "/prompts",
+  settings: "/settings",
+};
+
+function pageFromPathname(pathname: string): NovaPage {
+  if (pathname.startsWith("/chat")) return "chat";
+  if (pathname.startsWith("/library")) return "library";
+  if (pathname.startsWith("/prompts")) return "prompts";
+  if (pathname.startsWith("/settings")) return "settings";
+  return "create";
+}
+
+const PAGE_METADATA: Record<NovaPage, { title: string; description: string }> = {
+  create: {
+    title: "Create — Dreambees Nova Studio",
+    description: "Prompt for images by style, mood, and aspect ratio in Dreambees Nova Studio.",
+  },
+  chat: {
+    title: "Chat — Dreambees Nova Studio",
+    description: "Iteratively prompt and refine visual scenes across multi-turn conversations.",
+  },
+  library: {
+    title: "Library — Dreambees Nova Studio",
+    description: "Browse, search, and favorite your curated visual collection.",
+  },
+  prompts: {
+    title: "Prompt sets — Dreambees Nova Studio",
+    description: "Save, organize, and rerun your favorite creative image prompts.",
+  },
+  settings: {
+    title: "Settings — Dreambees Nova Studio",
+    description: "Manage your local Dreambees Nova Studio workspace and index.",
+  },
+};
+
 export function MicroStudioPage() {
-  const [page, setPage] = useState<NovaPage>("create");
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { sessionId: routeSessionId } = useParams<{ sessionId?: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const page = pageFromPathname(location.pathname);
+
+  const setPage = useCallback(
+    (next: NovaPage) => {
+      navigate(ROUTE_FOR_PAGE[next]);
+    },
+    [navigate],
+  );
   const [sidebarCompact, setSidebarCompact] = useState<boolean>(() =>
     safeReadJson(STORAGE_KEYS.sidebarCompact, false),
   );
@@ -234,10 +302,13 @@ export function MicroStudioPage() {
   const [weightsStatus, setWeightsStatus] = useState<WeightEngineStatus | null>(null);
   const [rebuilding, setRebuilding] = useState(false);
 
-  // Create composer state
+  // Create composer state (hydrated from URL query params when present)
   const [createPrompt, setCreatePrompt] = useState("");
-  const [resultCount, setResultCount] = useState(6);
-  const [aspectRatio, setAspectRatio] = useState("auto");
+  const [resultCount, setResultCount] = useState<number>(1);
+  const [aspectRatio, setAspectRatio] = useState<string>(() => {
+    const r = searchParams.get("ratio");
+    return r && ASPECT_RATIO_OPTIONS.some((o) => o.value === r) ? r : "auto";
+  });
   const [availableStyles, setAvailableStyles] = useState<StyleCollectionItem[]>([]);
   const [selectedStyle, setSelectedStyle] = useState<StyleCollectionItem | null>(null);
   const [availableMoods, setAvailableMoods] = useState<MoodCollectionItem[]>([]);
@@ -245,7 +316,6 @@ export function MicroStudioPage() {
   const [styleMoodOpen, setStyleMoodOpen] = useState(false);
   const [styleMoodTab, setStyleMoodTab] = useState<"style" | "mood">("style");
   const [styleMoodSearch, setStyleMoodSearch] = useState("");
-  const [deduplicate, setDeduplicate] = useState(true);
   const [submittingCreate, setSubmittingCreate] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [lastActivityNote, setLastActivityNote] = useState<string | null>(null);
@@ -262,9 +332,11 @@ export function MicroStudioPage() {
     () => new Set(safeReadJson<string[]>(STORAGE_KEYS.favorites, [])),
   );
 
-  // Library view filters
-  const [libraryTab, setLibraryTab] = useState<"all" | "favorites">("all");
-  const [librarySearch, setLibrarySearch] = useState("");
+  // Library view filters (hydrated from URL query params when present)
+  const [libraryTab, setLibraryTab] = useState<"all" | "favorites">(() =>
+    searchParams.get("view") === "favorites" ? "favorites" : "all",
+  );
+  const [librarySearch, setLibrarySearch] = useState<string>(() => searchParams.get("q") ?? "");
   const [libraryOrder, setLibraryOrder] = useState<"newest" | "likeness">("newest");
 
   // Chat sessions state
@@ -273,8 +345,23 @@ export function MicroStudioPage() {
   const [chatSearch, setChatSearch] = useState("");
   const [chatPrompt, setChatPrompt] = useState("");
   const [chatRefine, setChatRefine] = useState(true);
+  const [hybridMode, setHybridMode] = useState<HybridExecutionMode>("hybrid");
+  const [lunaPolicy, setLunaPolicy] = useState<LunaEscalationPolicy>("auto");
+  const [hybridQuality, setHybridQuality] = useState<"low" | "medium" | "high">("medium");
+  const [hybridModel, setHybridModel] = useState<HybridModelInfo | null>(null);
+  const [editingLayersTurnId, setEditingLayersTurnId] = useState<string | null>(null);
+  const [layerDraft, setLayerDraft] = useState<CompositionLayers | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [baseUrlDraft, setBaseUrlDraft] = useState("");
+  const [savingHybridConfig, setSavingHybridConfig] = useState(false);
   const [submittingChat, setSubmittingChat] = useState(false);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(null);
+  const [pinnedRef, setPinnedRef] = useState<{ url: string; id: string } | null>(null);
+  const [lockedLayers, setLockedLayers] = useState<string[]>([]);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [chatError, setChatError] = useState<string | null>(null);
+  const [lastFailedChatPrompt, setLastFailedChatPrompt] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   // Persisted saved prompt sets
@@ -332,12 +419,23 @@ export function MicroStudioPage() {
     }
   }, []);
 
+  const refreshHybridModel = useCallback(async () => {
+    try {
+      const info = await microApi.hybridModelInfo();
+      setHybridModel(info);
+      setBaseUrlDraft((prev) => (prev ? prev : info.base_url));
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     void refreshWeightsStatus();
     void refreshSessions();
     void refreshStyles();
     void refreshMoods();
-  }, [refreshWeightsStatus, refreshSessions, refreshStyles, refreshMoods]);
+    void refreshHybridModel();
+  }, [refreshWeightsStatus, refreshSessions, refreshStyles, refreshMoods, refreshHybridModel]);
 
   useEffect(() => {
     if (weightsStatus?.state === "ready") {
@@ -369,12 +467,101 @@ export function MicroStudioPage() {
     safeWriteJson(STORAGE_KEYS.sidebarCompact, sidebarCompact);
   }, [sidebarCompact]);
 
+  // Hydrate style/mood selection from URL query params once collections load
+  useEffect(() => {
+    const styleParam = searchParams.get("style");
+    if (styleParam && !selectedStyle && availableStyles.length > 0) {
+      const match = availableStyles.find((s) => s.id === styleParam);
+      if (match) setSelectedStyle(match);
+    }
+  }, [availableStyles, searchParams, selectedStyle]);
+
+  useEffect(() => {
+    const moodParam = searchParams.get("mood");
+    if (moodParam && !selectedMood && availableMoods.length > 0) {
+      const match = availableMoods.find((m) => m.id === moodParam);
+      if (match) setSelectedMood(match);
+    }
+  }, [availableMoods, searchParams, selectedMood]);
+
+  // Sync shareable URL query params for Create (?style=&mood=&ratio=) & Library (?view=&q=)
+  useEffect(() => {
+    if (page === "create") {
+      const next = new URLSearchParams();
+      if (selectedStyle) next.set("style", selectedStyle.id);
+      if (selectedMood) next.set("mood", selectedMood.id);
+      if (aspectRatio !== "auto") next.set("ratio", aspectRatio);
+      if (next.toString() !== searchParams.toString()) {
+        setSearchParams(next, { replace: true });
+      }
+    } else if (page === "library") {
+      const next = new URLSearchParams();
+      if (libraryTab === "favorites") next.set("view", "favorites");
+      if (librarySearch.trim()) next.set("q", librarySearch.trim());
+      if (next.toString() !== searchParams.toString()) {
+        setSearchParams(next, { replace: true });
+      }
+    }
+  }, [
+    page,
+    selectedStyle,
+    selectedMood,
+    aspectRatio,
+    libraryTab,
+    librarySearch,
+    searchParams,
+    setSearchParams,
+  ]);
+
+  // Dynamic per-route document title, meta description, and canonical link
+  useEffect(() => {
+    const meta = PAGE_METADATA[page];
+    const resolvedTitle =
+      page === "chat" && activeSession?.title
+        ? `${activeSession.title} — Chat — Dreambees Nova Studio`
+        : meta.title;
+    document.title = resolvedTitle;
+
+    const descEl = document.querySelector('meta[name="description"]');
+    if (descEl) descEl.setAttribute("content", meta.description);
+
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute("content", resolvedTitle);
+
+    const canonicalEl = document.querySelector('link[rel="canonical"]');
+    if (canonicalEl) {
+      const url = `${window.location.origin}${location.pathname}${location.search}`;
+      canonicalEl.setAttribute("href", url);
+    }
+  }, [page, activeSession?.title, location.pathname, location.search]);
+
+  // Sync deep-linked /chat/:sessionId URL to active session
+  useEffect(() => {
+    if (page !== "chat" || !routeSessionId) return;
+    if (activeSession?.session_id === routeSessionId) return;
+    let cancelled = false;
+    void microApi
+      .getSession(routeSessionId)
+      .then((full) => {
+        if (!cancelled) setActiveSession(full);
+      })
+      .catch(() => {
+        if (!cancelled) navigate("/chat", { replace: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [page, routeSessionId, activeSession?.session_id, navigate]);
+
   // Global keyboard shortcuts (Cmd/Ctrl+1..5, Cmd/Ctrl+K, Cmd/Ctrl+/, Escape)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setStyleMoodOpen(false);
         setShortcutsOpen(false);
+        setEditingLayersTurnId(null);
+        setLayerDraft(null);
+        setRenamingSessionId(null);
         return;
       }
       const mod = e.metaKey || e.ctrlKey;
@@ -405,7 +592,7 @@ export function MicroStudioPage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [setPage]);
 
   useEffect(() => {
     if (weightsStatus?.state !== "building" && weightsStatus?.state !== "initializing") {
@@ -419,7 +606,7 @@ export function MicroStudioPage() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeSession?.turns.length]);
+  }, [activeSession?.turns.length, pendingChatPrompt]);
 
   const appendTurnToLibrary = useCallback(
     (
@@ -464,7 +651,7 @@ export function MicroStudioPage() {
         {
           prompt: clean,
           limit: resultCount,
-          deduplicate,
+          deduplicate: true,
           diversity_lambda: 0.78,
           refine_from_session: false,
           aspect_ratio: aspectRatio === "auto" ? undefined : aspectRatio,
@@ -485,7 +672,9 @@ export function MicroStudioPage() {
           allCandidates,
           turn.walkthrough,
         );
-        setLastActivityNote(`Generated ${allCandidates.length} images in ${turn.latency_ms} ms`);
+        setLastActivityNote(
+          `Generated ${allCandidates.length} image${allCandidates.length === 1 ? "" : "s"}`,
+        );
       } else {
         setCreateError("No matching image found for this prompt.");
       }
@@ -501,7 +690,10 @@ export function MicroStudioPage() {
     }
   };
 
-  const handleChatSend = async (promptOverride?: string) => {
+  const handleChatSend = async (
+    promptOverride?: string,
+    layerPatch?: CompositionLayerPatch,
+  ) => {
     const clean = (promptOverride ?? chatPrompt).trim();
     if (!clean) return;
     chatAbortRef.current?.abort();
@@ -509,24 +701,47 @@ export function MicroStudioPage() {
     chatAbortRef.current = controller;
 
     setSubmittingChat(true);
+    setPendingChatPrompt(clean);
     setChatError(null);
+    setLastFailedChatPrompt(null);
+    const mergedPatch: CompositionLayerPatch | undefined =
+      layerPatch || pinnedRef || lockedLayers.length > 0
+        ? {
+            ...(layerPatch ?? {}),
+            ...(pinnedRef
+              ? { reference_image_url: pinnedRef.url, reference_image_id: pinnedRef.id }
+              : {}),
+            ...(lockedLayers.length > 0 && !layerPatch?.locked_layers
+              ? { locked_layers: lockedLayers }
+              : {}),
+          }
+        : undefined;
     try {
-      const resp = await microApi.infer(
+      const resp = await microApi.hybridCompose(
         {
           prompt: clean,
           session_id: activeSession?.session_id,
-          limit: 6,
-          deduplicate,
-          diversity_lambda: 0.78,
+          mode: hybridMode,
+          luna_policy: lunaPolicy,
+          quality: hybridQuality,
+          limit: resultCount,
           refine_from_session: chatRefine,
+          use_reference_image: true,
           aspect_ratio: aspectRatio === "auto" ? undefined : aspectRatio,
           style: selectedStyle?.id,
           mood: selectedMood?.id,
+          layers: mergedPatch,
         },
         controller.signal,
       );
       const updated = await microApi.getSession(resp.session_id);
       setActiveSession(updated);
+      setEditingLayersTurnId(null);
+      setLayerDraft(null);
+      if (resp.turn.composition?.locked_layers) {
+        setLockedLayers(resp.turn.composition.locked_layers);
+      }
+      navigate(`/chat/${encodeURIComponent(resp.session_id)}`, { replace: true });
       setChatPrompt("");
       const turn = resp.turn;
       const allCandidates = [...(turn.hero ? [turn.hero] : []), ...turn.alternatives];
@@ -543,13 +758,86 @@ export function MicroStudioPage() {
       }
       await refreshSessions();
       void refreshWeightsStatus();
+      void refreshHybridModel();
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       setChatError(err instanceof Error ? err.message : "Request failed");
+      setLastFailedChatPrompt(clean);
     } finally {
       if (chatAbortRef.current === controller) {
         setSubmittingChat(false);
+        setPendingChatPrompt(null);
       }
+    }
+  };
+
+  const handleStopChat = () => {
+    chatAbortRef.current?.abort();
+    setSubmittingChat(false);
+    setPendingChatPrompt(null);
+  };
+
+  const handleToggleLockLayer = (layerKey: string) => {
+    setLockedLayers((prev) =>
+      prev.includes(layerKey) ? prev.filter((k) => k !== layerKey) : [...prev, layerKey],
+    );
+  };
+
+  const handleRevertToTurn = async (turnId: string) => {
+    if (!activeSession) return;
+    try {
+      const updated = await microApi.revertSession(activeSession.session_id, turnId);
+      setActiveSession(updated);
+      const latestComp = [...updated.turns].reverse().find((t) => t.composition)?.composition;
+      setLockedLayers(latestComp?.locked_layers ?? []);
+      await refreshSessions();
+      showToast("Reverted chat to selected turn");
+    } catch {
+      showToast("Failed to revert turn");
+    }
+  };
+
+  const handleRenameSession = async (sessionId: string) => {
+    const clean = renameDraft.trim();
+    if (!clean) {
+      setRenamingSessionId(null);
+      return;
+    }
+    try {
+      const updated = await microApi.renameSession(sessionId, clean);
+      if (activeSession?.session_id === sessionId) {
+        setActiveSession(updated);
+      }
+      await refreshSessions();
+      showToast("Renamed chat");
+    } catch {
+      showToast("Failed to rename chat");
+    } finally {
+      setRenamingSessionId(null);
+    }
+  };
+
+  const handleSaveHybridConfig = async (clearKey = false) => {
+    setSavingHybridConfig(true);
+    try {
+      const updated = await microApi.updateHybridConfig({
+        api_key: !clearKey && apiKeyDraft.trim() ? apiKeyDraft.trim() : undefined,
+        clear_api_key: clearKey || undefined,
+        base_url: baseUrlDraft.trim() || undefined,
+        default_mode: hybridMode,
+        default_luna_policy: lunaPolicy,
+      });
+      setHybridModel(updated);
+      setApiKeyDraft("");
+      showToast(
+        clearKey
+          ? "Cleared Sunburst API key (local Traditional ML active)"
+          : "Saved gpt-image-2.6-sunburst configuration",
+      );
+    } catch {
+      showToast("Failed to update hybrid model settings");
+    } finally {
+      setSavingHybridConfig(false);
     }
   };
 
@@ -558,6 +846,7 @@ export function MicroStudioPage() {
     try {
       const created = await microApi.createSession();
       setActiveSession(created);
+      navigate(`/chat/${encodeURIComponent(created.session_id)}`);
       await refreshSessions();
     } catch (err) {
       setChatError(err instanceof Error ? err.message : "Failed to create chat");
@@ -569,6 +858,7 @@ export function MicroStudioPage() {
       const full = await microApi.getSession(sessionId);
       setActiveSession(full);
       setChatHistoryOpen(false);
+      navigate(`/chat/${encodeURIComponent(sessionId)}`);
     } catch {
       // Non-fatal
     }
@@ -580,6 +870,7 @@ export function MicroStudioPage() {
       await microApi.deleteSession(sessionId);
       if (activeSession?.session_id === sessionId) {
         setActiveSession(null);
+        navigate("/chat", { replace: true });
       }
       await refreshSessions();
     } catch {
@@ -660,6 +951,15 @@ export function MicroStudioPage() {
     return sessions.filter((s) => s.title.toLowerCase().includes(q));
   }, [sessions, chatSearch]);
 
+  const activeComposition = useMemo(() => {
+    if (!activeSession || activeSession.turns.length === 0) return null;
+    for (let i = activeSession.turns.length - 1; i >= 0; i -= 1) {
+      const comp = activeSession.turns[i]?.composition;
+      if (comp) return comp;
+    }
+    return null;
+  }, [activeSession]);
+
   const filteredPrompts = useMemo(() => {
     const q = promptSearch.trim().toLowerCase();
     if (!q) return savedPrompts;
@@ -709,9 +1009,8 @@ export function MicroStudioPage() {
             sidebarCompact ? "md:justify-center" : "md:justify-center lg:justify-start lg:px-3"
           }`}
         >
-          <button
-            type="button"
-            onClick={() => setPage("create")}
+          <Link
+            to="/create"
             className="flex items-center gap-2.5 text-left"
           >
             <NovaMark size={30} />
@@ -725,18 +1024,17 @@ export function MicroStudioPage() {
                 Nova Studio
               </span>
             </span>
-          </button>
+          </Link>
 
-          <button
-            type="button"
+          <Link
+            to="/settings"
             aria-label="Settings"
-            onClick={() => setPage("settings")}
             className={`inline-flex h-10 w-10 items-center justify-center rounded-lg md:hidden ${
               page === "settings" ? "bg-[#292a2b] text-[#edab93]" : "text-[#b5b2af]"
             }`}
           >
             <Settings className="h-5 w-5" />
-          </button>
+          </Link>
         </div>
 
         {/* Main Navigation */}
@@ -747,13 +1045,12 @@ export function MicroStudioPage() {
           {navItems.map((item) => {
             const active = page === item.id;
             return (
-              <button
+              <Link
                 key={item.id}
-                type="button"
+                to={ROUTE_FOR_PAGE[item.id]}
                 title={item.label}
                 aria-label={item.label}
                 aria-current={active ? "page" : undefined}
-                onClick={() => setPage(item.id)}
                 className={`relative flex min-h-[50px] flex-1 flex-col items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition md:min-h-[46px] md:flex-none md:flex-row md:gap-3 md:px-3 md:py-2.5 md:text-[14px] ${
                   sidebarCompact ? "md:justify-center" : "md:justify-center lg:justify-start"
                 } ${
@@ -777,7 +1074,7 @@ export function MicroStudioPage() {
                     {item.badge}
                   </span>
                 )}
-              </button>
+              </Link>
             );
           })}
         </nav>
@@ -811,12 +1108,11 @@ export function MicroStudioPage() {
             <PanelLeft className="h-4 w-4 shrink-0" />
             <span className={sidebarCompact ? "hidden" : "inline"}>Collapse</span>
           </button>
-          <button
-            type="button"
+          <Link
+            to="/settings"
             title="Settings"
             aria-label="Settings"
             aria-current={page === "settings" ? "page" : undefined}
-            onClick={() => setPage("settings")}
             className={`flex min-h-[46px] items-center gap-3 rounded-lg px-3 py-2.5 text-[14px] font-medium transition ${
               sidebarCompact ? "justify-center" : "justify-center lg:justify-start"
             } ${
@@ -829,7 +1125,7 @@ export function MicroStudioPage() {
               className={`h-[19px] w-[19px] ${page === "settings" ? "text-[#edab93]" : ""}`}
             />
             <span className={sidebarCompact ? "hidden" : "hidden lg:inline"}>Settings</span>
-          </button>
+          </Link>
         </div>
       </aside>
 
@@ -861,9 +1157,6 @@ export function MicroStudioPage() {
                         Give your imagination a place to begin.
                       </p>
                     </div>
-                    <span className="rounded-[6px] border border-[#3c3c3d] px-2.5 py-1.5 text-[11px] text-[#b5b2af]">
-                      Dreambees Nova
-                    </span>
                   </div>
 
                   {/* Compact Activity Strip */}
@@ -1162,50 +1455,35 @@ export function MicroStudioPage() {
                       </div>
 
                       <div>
-                        <label
-                          htmlFor="result-count"
-                          className="mb-1.5 block text-[12px] font-medium text-[#f3f0ec]"
-                        >
+                        <span className="mb-1.5 block text-[12px] font-medium text-[#f3f0ec]">
                           Images
-                        </label>
-                        <select
-                          id="result-count"
-                          value={resultCount}
-                          onChange={(e) => setResultCount(Number(e.target.value))}
-                          className="nova-input"
+                        </span>
+                        <div
+                          className="grid grid-cols-2 gap-2"
+                          role="group"
+                          aria-label="Number of images"
                         >
-                          {COUNT_OPTIONS.map((o) => (
-                            <option key={o.value} value={o.value}>
-                              {o.label}
-                            </option>
-                          ))}
-                        </select>
+                          {COUNT_OPTIONS.map((count) => {
+                            const active = resultCount === count;
+                            return (
+                              <button
+                                key={count}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setResultCount(count)}
+                                className={`flex min-h-[42px] items-center justify-center rounded-lg border font-mono text-[13px] font-semibold transition ${
+                                  active
+                                    ? "border-[#edab93] bg-[#312822] text-[#edab93]"
+                                    : "border-[#3c3c3d] bg-[#191a1b] text-[#b5b2af] hover:border-[#696361] hover:text-[#f3f0ec]"
+                                }`}
+                              >
+                                {count}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
-
-                    {/* Native Disclosure for Options */}
-                    <details className="mb-2 border-t border-[#303132] py-1">
-                      <summary className="flex min-h-[42px] cursor-pointer items-center justify-between text-[12px] text-[#b5b2af] hover:text-[#f3f0ec]">
-                        <span>
-                          Options{" "}
-                          <span className="ml-1.5 text-[11px] text-[#a19e9c]">
-                            {deduplicate ? "Unique results" : "All results"}
-                          </span>
-                        </span>
-                        <ChevronRight className="h-4 w-4" />
-                      </summary>
-                      <div className="pb-2 pt-1">
-                        <label className="flex cursor-pointer items-center gap-2.5 text-[12px] text-[#f3f0ec]">
-                          <input
-                            type="checkbox"
-                            checked={deduplicate}
-                            onChange={(e) => setDeduplicate(e.target.checked)}
-                            className="h-4 w-4 accent-[#edab93]"
-                          />
-                          <span>Filter duplicate results</span>
-                        </label>
-                      </div>
-                    </details>
 
                     <button
                       type="button"
@@ -1303,32 +1581,71 @@ export function MicroStudioPage() {
                     ) : (
                       filteredSessions.map((s) => {
                         const isActive = activeSession?.session_id === s.session_id;
+                        const isRenaming = renamingSessionId === s.session_id;
                         return (
                           <div
                             key={s.session_id}
                             role="button"
                             tabIndex={0}
-                            onClick={() => void handleSelectSession(s.session_id)}
+                            onClick={() => {
+                              if (!isRenaming) void handleSelectSession(s.session_id);
+                            }}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
+                              if (!isRenaming && (e.key === "Enter" || e.key === " ")) {
                                 void handleSelectSession(s.session_id);
                               }
                             }}
-                            className={`group flex cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-[13px] transition ${
+                            className={`group flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-3 py-2 text-[13px] transition ${
                               isActive
                                 ? "bg-[#2b2c2d] font-medium text-[#f3f0ec] shadow-[inset_3px_0_0_#edab93]"
                                 : "text-[#b5b2af] hover:bg-[#292a2b] hover:text-[#f3f0ec]"
                             }`}
                           >
-                            <span className="truncate">{s.title}</span>
-                            <button
-                              type="button"
-                              aria-label="Delete session"
-                              onClick={(e) => void handleDeleteSession(e, s.session_id)}
-                              className="rounded p-1 opacity-0 hover:text-[#ffb3b3] group-hover:opacity-100"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            {isRenaming ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameDraft}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameDraft(e.target.value)}
+                                onBlur={() => void handleRenameSession(s.session_id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleRenameSession(s.session_id);
+                                  } else if (e.key === "Escape") {
+                                    setRenamingSessionId(null);
+                                  }
+                                }}
+                                className="w-full rounded bg-[#171819] px-1.5 py-0.5 text-[12.5px] text-[#f3f0ec] outline-none ring-1 ring-[#edab93]"
+                              />
+                            ) : (
+                              <>
+                                <span className="truncate">{s.title}</span>
+                                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+                                  <button
+                                    type="button"
+                                    aria-label="Rename session"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenamingSessionId(s.session_id);
+                                      setRenameDraft(s.title);
+                                    }}
+                                    className="rounded p-1 hover:text-[#edab93]"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label="Delete session"
+                                    onClick={(e) => void handleDeleteSession(e, s.session_id)}
+                                    className="rounded p-1 hover:text-[#ffb3b3]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </>
+                            )}
                           </div>
                         );
                       })
@@ -1392,13 +1709,73 @@ export function MicroStudioPage() {
 
                             {/* Assistant Result directly on canvas */}
                             <div className="space-y-3">
-                              <div className="flex items-center gap-2 text-[12px] text-[#b5b2af]">
+                              <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#b5b2af]">
                                 <NovaMark size={18} />
-                                <span className="font-medium text-[#f3f0ec]">Dreambees Nova</span>
+                                <span className="font-medium text-[#f3f0ec]">
+                                  {turn.execution_backend === "gpt-image-2.6-sunburst"
+                                    ? "gpt-image-2.6-sunburst"
+                                    : "Dreambees Hybrid ML"}
+                                </span>
+                                {turn.creative_intent && (
+                                  <span className="rounded-md border border-[#3c3c3d] bg-[#252627] px-2 py-0.5 text-[10.5px] font-medium text-[#edab93]">
+                                    {INTENT_LABELS[turn.creative_intent] ?? turn.creative_intent}
+                                  </span>
+                                )}
+                                {turn.escalation_reason && (
+                                  <span
+                                    title={turn.escalation_reason}
+                                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${
+                                      turn.llm_escalated
+                                        ? "border-[#705347] bg-[#2f2420] text-[#f5bca8]"
+                                        : "border-[#32463a] bg-[#1a241e] text-[#b0d3bb]"
+                                    }`}
+                                  >
+                                    {turn.llm_escalated
+                                      ? (turn.llm_model ?? "gpt-6-luna")
+                                      : "ML Offloaded"}
+                                  </span>
+                                )}
                                 <span className="font-mono text-[11px] text-[#a19e9c]">
                                   {turn.latency_ms}ms
                                 </span>
+                                {turn.cost_breakdown && (
+                                  <span className="rounded-md border border-[#303132] bg-[#202122] px-2 py-0.5 font-mono text-[10.5px] text-[#b5b2af]">
+                                    ${turn.cost_breakdown.total_cost_usd.toFixed(4)}
+                                    {turn.cost_breakdown.text_cached_input_tokens > 0 && (
+                                      <span className="ml-1.5 text-[#b0d3bb]">
+                                        · {Math.round(turn.cost_breakdown.cache_hit_ratio * 100)}% cached
+                                      </span>
+                                    )}
+                                    {!turn.cost_breakdown.executed_remote &&
+                                      turn.cost_breakdown.cache_savings_usd > 0 && (
+                                        <span className="ml-1.5 text-[#edab93]">
+                                          · saved ${turn.cost_breakdown.cache_savings_usd.toFixed(4)}
+                                        </span>
+                                      )}
+                                  </span>
+                                )}
                               </div>
+
+                              {/* Turn-by-Turn Composition Diff Chips */}
+                              {turn.composition_diff && turn.composition_diff.length > 0 && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {turn.composition_diff.map((d) => (
+                                    <span
+                                      key={`${turn.turn_id}_${d.layer}_${d.summary}`}
+                                      className="rounded-md border border-[#303132] bg-[#1c1d1e] px-2 py-0.5 text-[11px] text-[#b5b2af]"
+                                    >
+                                      <span className="font-medium text-[#f3f0ec]">{d.layer}:</span>{" "}
+                                      {d.summary}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {turn.assistant_reply && (
+                                <p className="max-w-2xl text-[13.5px] leading-relaxed text-[#d7d3cf]">
+                                  {turn.assistant_reply}
+                                </p>
+                              )}
 
                               {turn.hero ? (
                                 <div className="space-y-3">
@@ -1439,10 +1816,275 @@ export function MicroStudioPage() {
                                   No matching image found.
                                 </p>
                               )}
+
+                              {/* Interactive Composition Layers + Shard-Learned Boosts + One-Click Refinements */}
+                              {turn.composition && (
+                                <div className="max-w-2xl space-y-2.5 pt-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (editingLayersTurnId === turn.turn_id) {
+                                          setEditingLayersTurnId(null);
+                                          setLayerDraft(null);
+                                        } else {
+                                          setEditingLayersTurnId(turn.turn_id);
+                                          setLayerDraft({ ...turn.composition! });
+                                        }
+                                      }}
+                                      className={`nova-btn !min-h-[30px] !px-2.5 !text-[11.5px] ${
+                                        editingLayersTurnId === turn.turn_id
+                                          ? "nova-btn-pressed"
+                                          : ""
+                                      }`}
+                                    >
+                                      <Layers className="h-3.5 w-3.5" />
+                                      {editingLayersTurnId === turn.turn_id
+                                        ? "Close layers"
+                                        : "Edit layers"}
+                                    </button>
+                                    {turn.hero && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setPinnedRef({
+                                            url: turn.hero!.original_url,
+                                            id: turn.hero!.image_id,
+                                          });
+                                          showToast(
+                                            "Pinned reference image ($1.00/1M cached input)",
+                                          );
+                                        }}
+                                        className={`nova-btn !min-h-[30px] !px-2.5 !text-[11.5px] ${
+                                          pinnedRef?.id === turn.hero.image_id
+                                            ? "nova-btn-pressed"
+                                            : ""
+                                        }`}
+                                      >
+                                        <Pin className="h-3.5 w-3.5" />
+                                        {pinnedRef?.id === turn.hero.image_id
+                                          ? "Pinned ref"
+                                          : "Use as ref"}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={submittingChat}
+                                      onClick={() => void handleChatSend("/vary")}
+                                      className="nova-btn !min-h-[30px] !px-2.5 !text-[11.5px]"
+                                    >
+                                      <Wand2 className="h-3.5 w-3.5" /> Vary
+                                    </button>
+                                    {activeSession &&
+                                      activeSession.turns[activeSession.turns.length - 1]
+                                        ?.turn_id !== turn.turn_id && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleRevertToTurn(turn.turn_id)}
+                                          className="nova-btn !min-h-[30px] !px-2.5 !text-[11.5px]"
+                                        >
+                                          <RotateCcw className="h-3.5 w-3.5" /> Revert here
+                                        </button>
+                                      )}
+                                  </div>
+
+                                  {/* Shard-Trained Additive Prompt Boosts */}
+                                  {turn.learned_prompt_boosts &&
+                                    turn.learned_prompt_boosts.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-[10.5px] font-medium uppercase tracking-wider text-[#a19e9c]">
+                                          Shard cues:
+                                        </span>
+                                        {turn.learned_prompt_boosts.map((boost) => (
+                                          <button
+                                            key={boost}
+                                            type="button"
+                                            disabled={submittingChat}
+                                            onClick={() =>
+                                              void handleChatSend(`add ${boost}`)
+                                            }
+                                            className="rounded-full border border-[#3c3c3d] bg-[#1a1b1c] px-2.5 py-0.5 text-[11px] text-[#edab93] transition hover:border-[#edab93] hover:bg-[#292a2b] disabled:opacity-45"
+                                          >
+                                            + {boost}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                  {/* Contextual Next-Step Suggestions */}
+                                  {turn.refinement_suggestions &&
+                                    turn.refinement_suggestions.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {turn.refinement_suggestions.map((chip) => (
+                                          <button
+                                            key={chip}
+                                            type="button"
+                                            disabled={submittingChat}
+                                            onClick={() => void handleChatSend(chip)}
+                                            className="rounded-lg border border-[#303132] bg-[#202122] px-2.5 py-1 text-[11.5px] text-[#d7d3cf] transition hover:border-[#edab93] hover:text-[#f3f0ec] disabled:opacity-45"
+                                          >
+                                            {chip}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                  {editingLayersTurnId === turn.turn_id && layerDraft && (
+                                    <div className="rounded-[12px] border border-[#3c3c3d] bg-[#202122] p-3.5">
+                                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Subject
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={layerDraft.subject}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                subject: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          />
+                                        </label>
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Environment
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={layerDraft.environment}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                environment: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          />
+                                        </label>
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Lighting &amp; Mood
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={layerDraft.lighting_mood}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                lighting_mood: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          />
+                                        </label>
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Style &amp; Medium
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={layerDraft.style_medium}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                style_medium: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          />
+                                        </label>
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Camera &amp; Framing
+                                          </span>
+                                          <input
+                                            type="text"
+                                            value={layerDraft.camera_framing}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                camera_framing: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          />
+                                        </label>
+                                        <label className="block">
+                                          <span className="text-[11px] font-medium text-[#a19e9c]">
+                                            Aspect Ratio
+                                          </span>
+                                          <select
+                                            value={layerDraft.aspect_ratio}
+                                            onChange={(e) =>
+                                              setLayerDraft({
+                                                ...layerDraft,
+                                                aspect_ratio: e.target.value,
+                                              })
+                                            }
+                                            className="nova-input mt-1 !min-h-[36px] !text-[12.5px]"
+                                          >
+                                            <option value="1:1">1:1 Square</option>
+                                            <option value="16:9">16:9 Wide</option>
+                                            <option value="9:16">9:16 Vertical</option>
+                                            <option value="4:3">4:3 Classic</option>
+                                            <option value="3:4">3:4 Portrait</option>
+                                          </select>
+                                        </label>
+                                      </div>
+                                      <div className="mt-3 flex items-center justify-end gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingLayersTurnId(null);
+                                            setLayerDraft(null);
+                                          }}
+                                          className="nova-btn !min-h-[34px] !text-[12px]"
+                                        >
+                                          Cancel
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={submittingChat}
+                                          onClick={() =>
+                                            void handleChatSend(
+                                              `Refine composition: ${layerDraft.subject}`,
+                                              layerDraft,
+                                            )
+                                          }
+                                          className="nova-btn nova-btn-primary !min-h-[34px] !text-[12px]"
+                                        >
+                                          <Sparkles className="h-3.5 w-3.5" /> Re-compose
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
                         );
                       })
+                    )}
+                    {/* Optimistic Pending Turn while Composing */}
+                    {pendingChatPrompt && (
+                      <div className="space-y-4">
+                        <div className="flex justify-end">
+                          <div className="max-w-xl rounded-[14px] border border-[#3c3c3d] bg-[#202122] px-4 py-3 text-[14px] text-[#f3f0ec]">
+                            <p className="whitespace-pre-wrap leading-relaxed">
+                              {pendingChatPrompt}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2.5 text-[12.5px] text-[#b5b2af]">
+                          <NovaMark size={18} />
+                          <span className="animate-pulse">
+                            Mining shard visual knowledge &amp; composing…
+                          </span>
+                        </div>
+                      </div>
                     )}
                     <div ref={chatEndRef} />
                   </div>
@@ -1450,9 +2092,105 @@ export function MicroStudioPage() {
                   {/* Persistent Bottom Chat Composer */}
                   <div className="border-t border-[#303132] pt-3">
                     {chatError && (
-                      <p className="mb-2 rounded-lg border border-[#704347] bg-[#3b2628] px-3 py-2 text-[12px] text-[#ffb3b3]">
-                        {chatError}
-                      </p>
+                      <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-[#704347] bg-[#3b2628] px-3 py-2 text-[12px] text-[#ffb3b3]">
+                        <span>{chatError}</span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {lastFailedChatPrompt && (
+                            <button
+                              type="button"
+                              onClick={() => void handleChatSend(lastFailedChatPrompt)}
+                              className="rounded border border-[#8e565c] bg-[#4b3033] px-2 py-0.5 text-[11px] font-medium text-[#ffdfdf] hover:bg-[#5c3a3e]"
+                            >
+                              Retry
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChatError(null);
+                              setLastFailedChatPrompt(null);
+                            }}
+                            className="rounded p-0.5 hover:bg-[#523336]"
+                            aria-label="Dismiss error"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Active Composition Ribbon (Live Locked Layers + Pinned Ref) */}
+                    {(activeComposition || pinnedRef) && (
+                      <div className="mb-2 flex flex-wrap items-center gap-1.5 rounded-[10px] border border-[#303132] bg-[#1b1c1d] px-2.5 py-1.5 text-[11px]">
+                        <span className="font-medium text-[#a19e9c]">Active scene:</span>
+                        {activeComposition &&
+                          (
+                            [
+                              { key: "subject", label: "Subject", val: activeComposition.subject },
+                              {
+                                key: "style",
+                                label: "Style",
+                                val: activeComposition.style_medium,
+                              },
+                              {
+                                key: "mood",
+                                label: "Mood",
+                                val: activeComposition.lighting_mood,
+                              },
+                            ] as const
+                          ).map((item) => {
+                            const locked = lockedLayers.includes(item.key);
+                            return (
+                              <button
+                                key={item.key}
+                                type="button"
+                                title={
+                                  locked
+                                    ? `Unlock ${item.label} layer`
+                                    : `Lock ${item.label} layer across turns`
+                                }
+                                onClick={() => handleToggleLockLayer(item.key)}
+                                className={`inline-flex max-w-[180px] items-center gap-1 rounded-md border px-2 py-0.5 transition ${
+                                  locked
+                                    ? "border-[#edab93] bg-[#2f2420] text-[#f5bca8]"
+                                    : "border-[#303132] bg-[#202122] text-[#d7d3cf] hover:border-[#3c3c3d]"
+                                }`}
+                              >
+                                {locked ? (
+                                  <Lock className="h-3 w-3 shrink-0" />
+                                ) : (
+                                  <Unlock className="h-3 w-3 shrink-0 opacity-50" />
+                                )}
+                                <span className="truncate">
+                                  {item.label}: {item.val}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        {activeComposition && (
+                          <span className="rounded-md border border-[#303132] bg-[#202122] px-2 py-0.5 font-mono text-[#b5b2af]">
+                            {activeComposition.aspect_ratio}
+                          </span>
+                        )}
+                        {pinnedRef && (
+                          <span className="inline-flex items-center gap-1.5 rounded-md border border-[#edab93] bg-[#2f2420] px-2 py-0.5 text-[#f5bca8]">
+                            <img
+                              src={pinnedRef.url}
+                              alt="Pinned reference"
+                              className="h-4 w-4 rounded object-cover"
+                            />
+                            <span>Ref pinned</span>
+                            <button
+                              type="button"
+                              aria-label="Detach reference"
+                              onClick={() => setPinnedRef(null)}
+                              className="hover:text-white"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     )}
                     <div className="rounded-[12px] border border-[#3c3c3d] bg-[#202122] p-2.5 focus-within:border-[#edab93]">
                       <textarea
@@ -1468,32 +2206,112 @@ export function MicroStudioPage() {
                         placeholder="Prompt or refine the visual scene…"
                         className="w-full resize-none bg-transparent px-2 py-1 text-[14px] text-[#f3f0ec] outline-none placeholder:text-[#a19e9c]"
                       />
-                      <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#303132] pt-2">
-                        <div className="flex items-center gap-2">
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#303132] pt-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <div
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#303132] bg-[#171819] p-0.5"
+                            role="group"
+                            aria-label="Hybrid execution mode"
+                          >
+                            {(
+                              [
+                                { id: "hybrid", label: "Hybrid" },
+                                { id: "local_ml", label: "Local ML" },
+                                { id: "sunburst", label: "Sunburst" },
+                              ] as const
+                            ).map((m) => (
+                              <button
+                                key={m.id}
+                                type="button"
+                                aria-pressed={hybridMode === m.id}
+                                onClick={() => setHybridMode(m.id)}
+                                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                                  hybridMode === m.id
+                                    ? "bg-[#edab93] text-[#271b16]"
+                                    : "text-[#b5b2af] hover:text-[#f3f0ec]"
+                                }`}
+                              >
+                                {m.label}
+                              </button>
+                            ))}
+                          </div>
+                          {hybridMode !== "local_ml" && (
+                            <select
+                              aria-label="Sunburst output quality"
+                              value={hybridQuality}
+                              onChange={(e) =>
+                                setHybridQuality(e.target.value as "low" | "medium" | "high")
+                              }
+                              className="h-[30px] rounded-lg border border-[#303132] bg-[#171819] px-2 text-[11px] text-[#d7d3cf] outline-none focus:border-[#edab93]"
+                            >
+                              <option value="low">Low</option>
+                              <option value="medium">Medium</option>
+                              <option value="high">High</option>
+                            </select>
+                          )}
+                          <button
+                            type="button"
+                            title="Cycle gpt-6-luna LLM escalation policy (Auto offloads repeatable tasks to ML)"
+                            onClick={() =>
+                              setLunaPolicy((p) =>
+                                p === "auto" ? "always" : p === "always" ? "off" : "auto",
+                              )
+                            }
+                            className={`nova-btn !min-h-[30px] !px-2.5 !text-[11px] ${
+                              lunaPolicy !== "off" ? "nova-btn-pressed" : ""
+                            }`}
+                          >
+                            Luna:{" "}
+                            {lunaPolicy === "auto"
+                              ? "Auto"
+                              : lunaPolicy === "always"
+                                ? "Always"
+                                : "Off"}
+                          </button>
                           <button
                             type="button"
                             aria-pressed={chatRefine}
                             onClick={() => setChatRefine((v) => !v)}
-                            className={`nova-btn !min-h-[34px] !px-2.5 !text-[12px] ${
+                            className={`nova-btn !min-h-[30px] !px-2.5 !text-[11px] ${
                               chatRefine ? "nova-btn-pressed" : ""
                             }`}
                           >
-                            Refine context: {chatRefine ? "On" : "Off"}
+                            Context: {chatRefine ? "On" : "Off"}
                           </button>
-                          <span className="hidden text-[11px] text-[#a19e9c] sm:inline">
-                            Enter to send · Shift+Enter for new line
-                          </span>
                         </div>
-                        <button
-                          type="button"
-                          aria-label="Send prompt"
-                          disabled={submittingChat || !chatPrompt.trim()}
-                          onClick={() => void handleChatSend()}
-                          className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#edab93] text-[#271b16] transition hover:bg-[#f5bca8] disabled:opacity-45"
-                        >
-                          <ArrowUp className="h-4 w-4" />
-                        </button>
+                        {submittingChat ? (
+                          <button
+                            type="button"
+                            aria-label="Stop generation"
+                            onClick={handleStopChat}
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#704347] bg-[#3b2628] text-[#ffb3b3] transition hover:bg-[#523336]"
+                          >
+                            <Square className="h-3.5 w-3.5 fill-current" />
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label="Send prompt"
+                            disabled={!chatPrompt.trim()}
+                            onClick={() => void handleChatSend()}
+                            className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#edab93] text-[#271b16] transition hover:bg-[#f5bca8] disabled:opacity-45"
+                          >
+                            <ArrowUp className="h-4 w-4" />
+                          </button>
+                        )}
                       </div>
+                    </div>
+                    <div className="mt-1.5 hidden flex-wrap items-center justify-between gap-2 px-1 text-[10.5px] text-[#8d8a88] sm:flex">
+                      <span>
+                        Commands: <code className="text-[#b5b2af]">/style</code>{" "}
+                        <code className="text-[#b5b2af]">/mood</code>{" "}
+                        <code className="text-[#b5b2af]">/ratio 16:9</code>{" "}
+                        <code className="text-[#b5b2af]">/vary</code>{" "}
+                        <code className="text-[#b5b2af]">/lock subject</code>{" "}
+                        <code className="text-[#b5b2af]">/luna</code>{" "}
+                        <code className="text-[#b5b2af]">/reset</code>
+                      </span>
+                      <span>Enter to send · Shift+Enter for new line</span>
                     </div>
                   </div>
                 </div>
@@ -1756,6 +2574,167 @@ export function MicroStudioPage() {
                     ? `Indexing (${progressPct}%)…`
                     : "Refresh index"}
                 </button>
+              </section>
+
+              {/* Hybrid Generative Model (gpt-image-2.6-sunburst + Traditional ML) */}
+              <section className="border-t border-[#303132] py-6">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-[16px] font-semibold text-[#f3f0ec]">
+                      Hybrid Generative Model ·{" "}
+                      <span className="font-mono text-[#edab93]">
+                        {hybridModel?.model ?? "gpt-image-2.6-sunburst"}
+                      </span>
+                    </h2>
+                    <p className="mt-0.5 text-[12.5px] text-[#a19e9c]">
+                      Offloads repeatable tasks to local Traditional ML; escalates complex creative
+                      reasoning to{" "}
+                      <code className="text-[#d7d3cf]">
+                        {hybridModel?.luna_model ?? "gpt-6-luna"}
+                      </code>{" "}
+                      (<code className="text-[#a19e9c]">/v1/responses</code>) and renders via{" "}
+                      <code className="text-[#d7d3cf]">gpt-image-2.6-sunburst</code>.
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                      hybridModel?.api_key_configured
+                        ? "border-[#3c5945] bg-[#1e2d23] text-[#b0d3bb]"
+                        : "border-[#3c3c3d] bg-[#202122] text-[#b5b2af]"
+                    }`}
+                  >
+                    {hybridModel?.api_key_configured
+                      ? "Sunburst API Connected"
+                      : "Local Traditional ML Fallback"}
+                  </span>
+                </div>
+
+                {/* Exact Rate Card Table */}
+                <div className="mb-5 overflow-x-auto rounded-[10px] border border-[#303132] bg-[#202122]">
+                  <table className="w-full text-left text-[12.5px]">
+                    <thead>
+                      <tr className="border-b border-[#303132] text-[11px] uppercase tracking-wider text-[#a19e9c]">
+                        <th className="px-4 py-2.5">Modality</th>
+                        <th className="px-4 py-2.5">Input / 1M</th>
+                        <th className="px-4 py-2.5">Output / 1M</th>
+                        <th className="px-4 py-2.5">Cached Input / 1M</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#303132] font-mono text-[#f3f0ec]">
+                      <tr>
+                        <td className="px-4 py-2.5 font-sans font-medium">Image</td>
+                        <td className="px-4 py-2.5">
+                          ${(hybridModel?.pricing.image_input_per_million_usd ?? 4.0).toFixed(2)}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          ${(hybridModel?.pricing.image_output_per_million_usd ?? 15.0).toFixed(2)}
+                        </td>
+                        <td className="px-4 py-2.5 text-[#b0d3bb]">
+                          $
+                          {(
+                            hybridModel?.pricing.image_cached_input_per_million_usd ?? 1.0
+                          ).toFixed(2)}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-4 py-2.5 font-sans font-medium">Text</td>
+                        <td className="px-4 py-2.5">
+                          ${(hybridModel?.pricing.text_input_per_million_usd ?? 2.5).toFixed(2)}
+                        </td>
+                        <td className="px-4 py-2.5 text-[#a19e9c]">—</td>
+                        <td className="px-4 py-2.5 text-[#b0d3bb]">
+                          $
+                          {(
+                            hybridModel?.pricing.text_cached_input_per_million_usd ?? 0.625
+                          ).toFixed(3)}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {hybridModel && (
+                  <div className="mb-5 grid grid-cols-2 gap-3 rounded-[10px] border border-[#303132] bg-[#202122] p-4 sm:grid-cols-4">
+                    <div>
+                      <div className="text-[11px] text-[#a19e9c]">Hybrid Turns</div>
+                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#f3f0ec]">
+                        {hybridModel.telemetry.total_turns}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#a19e9c]">ML Offload Rate</div>
+                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#b0d3bb]">
+                        {hybridModel.telemetry.total_turns > 0
+                          ? `${Math.round(hybridModel.telemetry.ml_offload_pct)}%`
+                          : "100%"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#a19e9c]">Session Spend</div>
+                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#f3f0ec]">
+                        ${hybridModel.telemetry.cumulative_cost_usd.toFixed(4)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#a19e9c]">Cache + ML Savings</div>
+                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#b0d3bb]">
+                        ${hybridModel.telemetry.cumulative_cache_savings_usd.toFixed(4)}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-[11.5px] font-medium text-[#b5b2af]">
+                      OpenAI / Sunburst API Key (in-memory only)
+                    </span>
+                    <input
+                      type="password"
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                      placeholder={
+                        hybridModel?.api_key_configured
+                          ? "•••••••••••••••• (configured)"
+                          : "sk-..."
+                      }
+                      className="nova-input mt-1"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11.5px] font-medium text-[#b5b2af]">
+                      API Base URL
+                    </span>
+                    <input
+                      type="url"
+                      value={baseUrlDraft}
+                      onChange={(e) => setBaseUrlDraft(e.target.value)}
+                      placeholder="https://api.openai.com/v1"
+                      className="nova-input mt-1"
+                    />
+                  </label>
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={savingHybridConfig}
+                    onClick={() => void handleSaveHybridConfig(false)}
+                    className="nova-btn nova-btn-primary"
+                  >
+                    Save Sunburst config
+                  </button>
+                  {hybridModel?.api_key_configured && (
+                    <button
+                      type="button"
+                      disabled={savingHybridConfig}
+                      onClick={() => void handleSaveHybridConfig(true)}
+                      className="nova-btn"
+                    >
+                      Clear API key
+                    </button>
+                  )}
+                </div>
               </section>
 
               {/* Workspace Links */}

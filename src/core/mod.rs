@@ -5,7 +5,8 @@ pub mod lookup;
 pub mod store_service;
 
 pub use lookup::{
-    GalxLookupKernel, PseudoInferenceEngine, PseudoInferenceRequest, PseudoInferenceResponse,
-    WeightEngineStatus,
+    GalxLookupKernel, HybridComposeRequest, HybridComposeResponse, HybridConfigUpdate,
+    HybridModelInfo, HybridTelemetry, PseudoInferenceEngine, PseudoInferenceRequest,
+    PseudoInferenceResponse, WeightEngineStatus,
 };
 pub use store_service::StoreService;

@@ -54,7 +54,15 @@ export function App() {
       <BrowserRouter>
         <StoreProvider>
           <Routes>
-            <Route path="/" element={<MicroStudioPage />} />
+            <Route path="/" element={<Navigate to="/create" replace />} />
+            <Route element={<MicroStudioPage />}>
+              <Route path="/create" element={null} />
+              <Route path="/chat" element={null} />
+              <Route path="/chat/:sessionId" element={null} />
+              <Route path="/library" element={null} />
+              <Route path="/prompts" element={null} />
+              <Route path="/settings" element={null} />
+            </Route>
             <Route
               path="/store"
               element={

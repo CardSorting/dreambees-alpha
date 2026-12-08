@@ -270,13 +270,6 @@ export function NovaImageDialog({
               </div>
             )}
 
-            <dl className="grid grid-cols-[90px_minmax(0,1fr)] gap-y-2 border-t border-[#303132] pt-4 text-[12px]">
-              <dt className="text-[#a19e9c]">Match</dt>
-              <dd className="font-mono text-[#f3f0ec]">{candidate.likeness_pct.toFixed(1)}%</dd>
-              <dt className="text-[#a19e9c]">Render time</dt>
-              <dd className="font-mono text-[#f3f0ec]">{item.latencyMs} ms</dd>
-            </dl>
-
             {/* NOVAV2 Action Buttons */}
             <div className="mt-auto flex flex-wrap gap-2 pt-2">
               {onMoreLikeThis && (

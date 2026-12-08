@@ -664,3 +664,287 @@ fn positional_tokenizer_preserves_repeated_bigrams_multi_negation_and_durable_cd
         anime_style.preview_url
     );
 }
+
+#[tokio::test]
+async fn hybrid_sunburst_compose_tracks_prefix_cache_layers_and_pricing() {
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let store = build_store_service(None).expect("in-memory store");
+    store
+        .lookup_kernel()
+        .seed_default_asset_if_empty()
+        .expect("seed lookup asset");
+    store
+        .micro_engine()
+        .rebuild_weights_from_ledger()
+        .expect("build weights from ledger");
+
+    let app = build_router(store);
+
+    // 1. Model card & exact pricing schedule
+    let model_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/hybrid/model")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(model_resp.status(), StatusCode::OK);
+    let model_json = resp_json(model_resp).await;
+    assert_eq!(model_json["model"], "gpt-image-2.6-sunburst");
+    assert_eq!(model_json["pricing"]["image_input_per_million_usd"], 4.0);
+    assert_eq!(model_json["pricing"]["image_output_per_million_usd"], 15.0);
+    assert_eq!(
+        model_json["pricing"]["image_cached_input_per_million_usd"],
+        1.0
+    );
+    assert_eq!(model_json["pricing"]["text_input_per_million_usd"], 2.5);
+    assert!(model_json["pricing"]["text_output_per_million_usd"].is_null());
+    assert_eq!(
+        model_json["pricing"]["text_cached_input_per_million_usd"],
+        0.625
+    );
+
+    // 2. Turn 1: initial hybrid composition (local_ml mode for deterministic offline test)
+    let turn1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/compose")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "prompt": "cyberpunk samurai standing on a neon rooftop",
+                        "mode": "local_ml",
+                        "aspect_ratio": "16:9",
+                        "style": "cyberpunk",
+                        "mood": "neon-night"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn1_resp.status(), StatusCode::OK);
+    let t1 = resp_json(turn1_resp).await;
+    let session_id = t1["session_id"].as_str().unwrap().to_string();
+    let prefix_hash_1 = t1["turn"]["cost_breakdown"]["cache_prefix_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(t1["turn"]["assistant_reply"]
+        .as_str()
+        .unwrap()
+        .contains("Composed"));
+    assert_eq!(t1["turn"]["composition"]["aspect_ratio"], "16:9");
+    assert_eq!(t1["turn"]["cost_breakdown"]["text_cached_input_tokens"], 0);
+
+    // 3. Turn 2: incremental follow-up reuses stable prefix -> cached input tokens > 0
+    let turn2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/compose")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": session_id,
+                        "prompt": "add falling rain and sharper reflections",
+                        "mode": "local_ml",
+                        "aspect_ratio": "16:9",
+                        "style": "cyberpunk",
+                        "mood": "neon-night"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn2_resp.status(), StatusCode::OK);
+    let t2 = resp_json(turn2_resp).await;
+    assert_eq!(
+        t2["turn"]["cost_breakdown"]["cache_prefix_hash"]
+            .as_str()
+            .unwrap(),
+        prefix_hash_1
+    );
+    assert!(
+        t2["turn"]["cost_breakdown"]["text_cached_input_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "follow-up turn should hit cached prefix tokens"
+    );
+
+    // 4. Turn 3: explicit interactive layer patch overrides lighting_mood & aspect_ratio
+    let turn3_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/compose")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": session_id,
+                        "prompt": "refine composition layers",
+                        "mode": "local_ml",
+                        "layers": {
+                            "lighting_mood": "warm golden hour rim lighting",
+                            "aspect_ratio": "9:16"
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn3_resp.status(), StatusCode::OK);
+    let t3 = resp_json(turn3_resp).await;
+    assert_eq!(
+        t3["turn"]["composition"]["lighting_mood"],
+        "warm golden hour rim lighting"
+    );
+    assert_eq!(t3["turn"]["composition"]["aspect_ratio"], "9:16");
+}
+
+#[tokio::test]
+async fn hybrid_sessions_persist_rename_revert_and_enforce_luna_offload_gate() {
+    use dreambees_omega::infrastructure::MicroRuntimeBridge;
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // 1. Verify disk-backed session persistence across bridge restart
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge1 = MicroRuntimeBridge::with_persistence(Some(tmp.path()));
+    let created = bridge1.create_session(Some("Neon Samurai Study".to_string()));
+    let sid_disk = created.session_id.clone();
+    drop(bridge1);
+
+    let bridge2 = MicroRuntimeBridge::with_persistence(Some(tmp.path()));
+    let restored = bridge2
+        .get_session(&sid_disk)
+        .expect("session should survive restart on disk");
+    assert_eq!(restored.title, "Neon Samurai Study");
+
+    // 2. Verify HTTP rename, revert, and Luna escalation offload routing
+    let store = build_store_service(None).expect("in-memory store");
+    store
+        .lookup_kernel()
+        .seed_default_asset_if_empty()
+        .expect("seed lookup asset");
+    store
+        .micro_engine()
+        .rebuild_weights_from_ledger()
+        .expect("build weights from ledger");
+    let app = build_router(store);
+
+    // Turn 1: repeatable slash command -> offloaded to Traditional ML
+    let t1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/compose")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "prompt": "/style watercolor",
+                        "mode": "local_ml",
+                        "luna_policy": "auto"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1_resp.status(), StatusCode::OK);
+    let t1 = resp_json(t1_resp).await;
+    let session_id = t1["session_id"].as_str().unwrap().to_string();
+    let turn1_id = t1["turn"]["turn_id"].as_str().unwrap().to_string();
+    assert_eq!(t1["turn"]["llm_escalated"], false);
+    assert!(t1["turn"]["escalation_reason"]
+        .as_str()
+        .unwrap()
+        .contains("Offloaded to Traditional ML"));
+
+    // Turn 2: advisory question triggers Luna escalation gate (graceful fallback without API key)
+    let t2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/compose")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "session_id": session_id,
+                        "prompt": "what lighting and framing would elevate this scene?",
+                        "mode": "local_ml",
+                        "luna_policy": "auto"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(t2_resp.status(), StatusCode::OK);
+    let t2 = resp_json(t2_resp).await;
+    assert_eq!(t2["turn"]["creative_intent"], "advisory");
+    assert!(t2["turn"]["escalation_reason"]
+        .as_str()
+        .unwrap()
+        .contains("Escalated to gpt-6-luna"));
+
+    // Rename session via PATCH /api/micro/sessions/:id
+    let rename_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/micro/sessions/{session_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "title": "Watercolor Study" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rename_resp.status(), StatusCode::OK);
+    let renamed = resp_json(rename_resp).await;
+    assert_eq!(renamed["title"], "Watercolor Study");
+
+    // Revert session back to Turn 1 via POST /api/micro/sessions/:id/revert
+    let revert_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/micro/sessions/{session_id}/revert"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "turn_id": turn1_id }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revert_resp.status(), StatusCode::OK);
+    let reverted = resp_json(revert_resp).await;
+    assert_eq!(reverted["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(reverted["turns"][0]["turn_id"], turn1_id);
+}

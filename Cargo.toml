@@ -22,6 +22,8 @@ hex = "0.4"
 thiserror = "1"
 parking_lot = "0.12"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
 heav3ns-press = { path = "HEAV3NS-PRESS" }
 heav3ns-micro = { path = "HEAV3NS-MICRO" }
 

@@ -1,0 +1,24 @@
+{
+  "name": "Dreambees Nova Studio",
+  "short_name": "Dreambees",
+  "description": "Local creative image studio for prompting, curating, and exploring visual collections.",
+  "start_url": "/create",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#171819",
+  "theme_color": "#171819",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

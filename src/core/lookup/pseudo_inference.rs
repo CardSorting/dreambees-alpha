@@ -2,23 +2,38 @@
 //! Zero-LLM Pseudo-Inference orchestration powered by embedded HEAV3NS-MICRO
 //! and direct `GLXB` shard traditional ML weights.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
-use heav3ns_micro::session::estimate_text_tokens;
+use heav3ns_micro::session::{estimate_text_tokens, fnv1a_32};
 use heav3ns_micro::{EngineProgressPhase, EngineProgressStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
-    FabricError, InvertedWeightIndex, MoodCollectionItem, StyleCollectionItem, WeightIndexBuilder,
-    WeightIndexStats, WeightModelConfig, WeightedQueryParams,
+    build_composition_plan, calculate_sunburst_cost, compute_composition_diff,
+    estimate_sunburst_image_input_tokens, estimate_sunburst_image_output_tokens,
+    evaluate_luna_escalation, merge_luna_advice_into_layers, parse_chat_directives,
+    verify_pixel_caption_alignment, AciComparativeEvalReport, AciDiscoveryEngine,
+    AciDiscoveryQuery, AciDiscoveryResult, AciRetrievalEvaluator, ComposedRetrievalEngine,
+    ComposedRetrievalRequest, ComposedRetrievalResult, CompositionLayerPatch, FabricError,
+    HybridExecutionMode, InvertedWeightIndex, LunaEscalationPolicy, MoodCollectionItem,
+    PixelCaptionAlignment, PixelVisualEncoder, PixelVisualEvidence, RelevanceFeedbackEntry,
+    RelevanceFeedbackKind, RgbImageFrame, ScoreBreakdown, SimilarImagesResult, StyleCollectionItem,
+    SunburstPricing, SunburstQuality, VisionBackbone, VisualUnderstandingExtractor,
+    VisualUnderstandingRecord, WeightIndexBuilder, WeightIndexStats, WeightModelConfig,
+    WeightedInferenceCandidate, WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport,
+    Zenith4AuditReport,
 };
 use crate::infrastructure::{
     build_weights_from_r2_shards, load_cached_weights, save_cached_weights, weight_cache_path,
-    MicroInferenceTurn, MicroRuntimeBridge, MicroSession, MicroSessionSummary,
+    CrossModalBackboneStatus, LunaClient, LunaConsultRequest, MicroInferenceTurn,
+    MicroRuntimeBridge, MicroSession, MicroSessionSummary, PretrainedImageEncoding,
+    PretrainedVisionClient, SunburstClient, SunburstClientConfig, SunburstGenerateRequest,
+    VisionBackboneStatus,
 };
 use crate::plumbing::sync::SharedState;
 
@@ -72,8 +87,78 @@ struct BuildProgress {
     last_error: Option<String>,
 }
 
-/// Core orchestrator for reverse image prompting (pseudo-inference) using
-/// embedded HEAV3NS-MICRO without any LLM.
+/// Request payload for `POST /api/micro/hybrid/compose`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HybridComposeRequest {
+    pub prompt: String,
+    pub session_id: Option<String>,
+    pub mode: Option<HybridExecutionMode>,
+    pub luna_policy: Option<LunaEscalationPolicy>,
+    pub aspect_ratio: Option<String>,
+    pub style: Option<String>,
+    pub mood: Option<String>,
+    pub quality: Option<String>,
+    pub refine_from_session: Option<bool>,
+    pub use_reference_image: Option<bool>,
+    pub layers: Option<CompositionLayerPatch>,
+    pub limit: Option<usize>,
+}
+
+/// Response payload for `POST /api/micro/hybrid/compose`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridComposeResponse {
+    pub session_id: String,
+    pub session_title: String,
+    pub session_fingerprint: String,
+    pub runtime: String,
+    pub model: String,
+    pub mode_requested: HybridExecutionMode,
+    pub executed_remote: bool,
+    pub fallback_reason: Option<String>,
+    pub pricing: SunburstPricing,
+    pub turn: MicroInferenceTurn,
+}
+
+/// Cumulative runtime telemetry for the hybrid generative model.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HybridTelemetry {
+    pub total_turns: u64,
+    pub remote_sunburst_turns: u64,
+    pub local_ml_turns: u64,
+    pub luna_escalated_turns: u64,
+    pub ml_offloaded_turns: u64,
+    pub ml_offload_pct: f32,
+    pub cumulative_cost_usd: f64,
+    pub cumulative_cache_savings_usd: f64,
+}
+
+/// Public model card, pricing table, and configuration status (`GET /api/micro/hybrid/model`).
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridModelInfo {
+    pub runtime: String,
+    pub model: String,
+    pub luna_model: String,
+    pub base_url: String,
+    pub api_key_configured: bool,
+    pub default_mode: HybridExecutionMode,
+    pub default_luna_policy: LunaEscalationPolicy,
+    pub pricing: SunburstPricing,
+    pub telemetry: HybridTelemetry,
+}
+
+/// Runtime config update payload (`POST /api/micro/hybrid/config`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct HybridConfigUpdate {
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub base_url: Option<String>,
+    pub default_mode: Option<HybridExecutionMode>,
+    pub default_luna_policy: Option<LunaEscalationPolicy>,
+}
+
+/// Core orchestrator for reverse image prompting (pseudo-inference) and hybrid
+/// `gpt-image-2.6-sunburst` + `gpt-6-luna` + Traditional ML interactive compositions using
+/// embedded HEAV3NS-MICRO.
 #[derive(Clone)]
 pub struct PseudoInferenceEngine {
     index: SharedState<Arc<InvertedWeightIndex>>,
@@ -81,6 +166,15 @@ pub struct PseudoInferenceEngine {
     kernel: GalxLookupKernel,
     data_dir: Option<PathBuf>,
     progress: SharedState<BuildProgress>,
+    sunburst_client: SunburstClient,
+    luna_client: LunaClient,
+    vision_client: PretrainedVisionClient,
+    sunburst_config: SharedState<SunburstClientConfig>,
+    default_hybrid_mode: SharedState<HybridExecutionMode>,
+    default_luna_policy: SharedState<LunaEscalationPolicy>,
+    hybrid_telemetry: SharedState<HybridTelemetry>,
+    luna_response_cache: SharedState<HashMap<String, crate::domain::LunaCreativeAdvice>>,
+    feedback_log: SharedState<Vec<RelevanceFeedbackEntry>>,
 }
 
 impl PseudoInferenceEngine {
@@ -91,13 +185,22 @@ impl PseudoInferenceEngine {
     pub fn new(kernel: GalxLookupKernel, data_dir: Option<PathBuf>) -> Self {
         let engine = Self {
             index: SharedState::new(Arc::new(InvertedWeightIndex::default())),
-            bridge: MicroRuntimeBridge::new(),
+            bridge: MicroRuntimeBridge::with_persistence(data_dir.as_deref()),
             kernel,
             data_dir: data_dir.clone(),
             progress: SharedState::new(BuildProgress {
                 state: "initializing".to_string(),
                 ..Default::default()
             }),
+            sunburst_client: SunburstClient::new(),
+            luna_client: LunaClient::new(),
+            vision_client: PretrainedVisionClient::new(),
+            sunburst_config: SharedState::new(SunburstClientConfig::default()),
+            default_hybrid_mode: SharedState::new(HybridExecutionMode::Hybrid),
+            default_luna_policy: SharedState::new(LunaEscalationPolicy::Auto),
+            hybrid_telemetry: SharedState::new(HybridTelemetry::default()),
+            luna_response_cache: SharedState::new(HashMap::new()),
+            feedback_log: SharedState::new(Vec::new()),
         };
 
         if let Some(dir) = data_dir {
@@ -291,6 +394,22 @@ impl PseudoInferenceEngine {
         }
     }
 
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        title: String,
+    ) -> Result<MicroSession, FabricError> {
+        self.bridge.rename_session(session_id, title)
+    }
+
+    pub fn revert_session_to_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<MicroSession, FabricError> {
+        self.bridge.revert_to_turn(session_id, turn_id)
+    }
+
     /// Executes a complete zero-LLM HEAV3NS-MICRO pseudo-inference turn:
     /// `Prompt -> Normalize & Expand -> Direct Shard Weight Scoring -> Dedup & MMR -> Present Image`.
     pub fn infer(
@@ -455,6 +574,18 @@ impl PseudoInferenceEngine {
             hero,
             alternatives: results,
             walkthrough,
+            execution_backend: Some("local_traditional_ml".to_string()),
+            assistant_reply: None,
+            composition: None,
+            cost_breakdown: None,
+            refinement_suggestions: Vec::new(),
+            creative_intent: None,
+            composition_diff: Vec::new(),
+            learned_prompt_boosts: Vec::new(),
+            corpus_density: None,
+            llm_escalated: false,
+            llm_model: None,
+            escalation_reason: None,
             created_at: Utc::now(),
         };
 
@@ -469,6 +600,879 @@ impl PseudoInferenceEngine {
             zero_llm: true,
             turn,
             weights_state,
+        })
+    }
+
+    /// Returns the workspace data directory (used to serve locally saved PNG compositions).
+    pub fn data_dir(&self) -> Option<&PathBuf> {
+        self.data_dir.as_ref()
+    }
+
+    /// Runs ACI Creative Discovery (`More like this`, `Less like this`, exclusions, vector steering).
+    pub fn aci_discover(&self, req: &AciDiscoveryQuery) -> Result<AciDiscoveryResult, FabricError> {
+        let index_arc = self.index.read().clone();
+        AciDiscoveryEngine::discover(&index_arc, req)
+    }
+
+    /// Runs Google Lens-style Image-to-Image visual/semantic similarity across indexed shards.
+    pub fn aci_find_similar(
+        &self,
+        image_id: &str,
+        limit: usize,
+    ) -> Result<SimilarImagesResult, FabricError> {
+        let index_arc = self.index.read().clone();
+        AciDiscoveryEngine::find_similar_images(&index_arc, image_id, limit)
+    }
+
+    /// Extracts a provenance-separated `VisualUnderstandingRecord` for an indexed image.
+    pub fn aci_understand_image(
+        &self,
+        image_id: &str,
+    ) -> Result<VisualUnderstandingRecord, FabricError> {
+        let index_arc = self.index.read().clone();
+        let doc = index_arc
+            .docs
+            .iter()
+            .find(|d| d.image_id == image_id)
+            .ok_or_else(|| {
+                FabricError::NotFound(format!("image '{image_id}' not found in weight index"))
+            })?;
+        Ok(VisualUnderstandingExtractor::analyze_doc(doc))
+    }
+
+    /// Runs the reproducible 4-strategy scientific comparative evaluation (`KeywordOnly` vs
+    /// `EmbeddingOnly` vs `Hybrid` vs `HybridWithRerank`).
+    pub fn aci_run_eval(&self, k: usize) -> AciComparativeEvalReport {
+        AciRetrievalEvaluator::run_standard_benchmark(k)
+    }
+
+    /// Runs ZENITH 2.0 Composed Image Retrieval (CIR) + Multi-Vector `MaxSim` + Adaptive Planner.
+    pub fn aci_compose_retrieve(
+        &self,
+        req: &ComposedRetrievalRequest,
+    ) -> Result<ComposedRetrievalResult, FabricError> {
+        let index_arc = self.index.read().clone();
+        ComposedRetrievalEngine::retrieve(&index_arc, req)
+    }
+
+    /// Runs the ZENITH 2.0 Ablation Benchmark comparing `single_vector_global` vs
+    /// `multi_vector_late_interaction` vs `zenith2_adaptive_composed`.
+    pub fn aci_run_ablation(&self, k: usize) -> Zenith2AblationReport {
+        AciRetrievalEvaluator::run_zenith2_ablation_benchmark(k)
+    }
+
+    /// Runs the non-saturated ZENITH 3.0 Hard-Negative & Pixel-Grounded Benchmark.
+    pub fn aci_run_zenith3_eval(&self, k: usize) -> Zenith3HardEvalReport {
+        AciRetrievalEvaluator::run_zenith3_hard_benchmark(k)
+    }
+
+    /// Runs the ZENITH 4.0 Forensic Audit (hard negatives + quantization error + spatial fidelity).
+    pub fn aci_run_zenith4_audit(&self, k: usize) -> Zenith4AuditReport {
+        AciRetrievalEvaluator::run_zenith4_audit(k)
+    }
+
+    /// Reports the active vision backbone status and embedding space compatibility contract.
+    pub fn aci_vision_status(&self) -> VisionBackboneStatus {
+        let cfg = self.sunburst_config.read().clone();
+        self.vision_client.status(&cfg)
+    }
+
+    /// Reports the formal ZENITH 6.0 cross-modal & region-aware capability status.
+    pub fn aci_cross_modal_status(&self) -> CrossModalBackboneStatus {
+        self.vision_client.cross_modal_status()
+    }
+
+    /// Runs ZENITH 6.0 5-region learned Apple Vision ANE encoding (`--regions`) + RGB pixel cross-check.
+    pub async fn aci_encode_image_regions(
+        &self,
+        image_base64: &str,
+        caption: Option<&str>,
+    ) -> Result<
+        (
+            Option<PretrainedImageEncoding>,
+            Option<PixelVisualEvidence>,
+            Option<PixelCaptionAlignment>,
+            bool,
+            Option<String>,
+        ),
+        FabricError,
+    > {
+        use base64::Engine as _;
+        let trimmed = image_base64.trim();
+        let cleaned = trimmed
+            .split_once(";base64,")
+            .map(|(_, b)| b)
+            .unwrap_or(trimmed);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| FabricError::BadRequest(format!("invalid base64 image: {e}")))?;
+
+        let (pretrained, used_fallback, fallback_reason) = match self
+            .vision_client
+            .encode_image_bytes_with_regions(&bytes)
+            .await
+        {
+            Ok(enc) => (Some(enc), false, None),
+            Err(err) => (None, true, Some(err.to_string())),
+        };
+
+        let pixel_evidence = RgbImageFrame::from_png_bytes(&bytes)
+            .ok()
+            .map(|frame| PixelVisualEncoder.encode_pixels(&frame).evidence);
+
+        let alignment = match (
+            &pixel_evidence,
+            caption.map(str::trim).filter(|c| !c.is_empty()),
+        ) {
+            (Some(ev), Some(cap)) => Some(verify_pixel_caption_alignment(ev, cap)),
+            _ => None,
+        };
+
+        Ok((
+            pretrained,
+            pixel_evidence,
+            alignment,
+            used_fallback,
+            fallback_reason,
+        ))
+    }
+
+    /// Records explicit user relevance feedback isolated by session.
+    pub fn record_relevance_feedback(
+        &self,
+        session_id: String,
+        image_id: String,
+        kind: RelevanceFeedbackKind,
+        note: Option<String>,
+        is_persistent_preference: bool,
+    ) -> Result<RelevanceFeedbackEntry, FabricError> {
+        if image_id.trim().is_empty() {
+            return Err(FabricError::BadRequest(
+                "image_id must not be empty".to_string(),
+            ));
+        }
+        let entry = RelevanceFeedbackEntry {
+            feedback_id: format!("fb_{}", uuid::Uuid::new_v4().simple()),
+            session_id: if session_id.trim().is_empty() {
+                "default".to_string()
+            } else {
+                session_id.trim().to_string()
+            },
+            image_id: image_id.trim().to_string(),
+            kind,
+            note: note.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            is_persistent_preference,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let mut guard = self.feedback_log.write();
+        if guard.len() >= 1024 {
+            guard.remove(0);
+        }
+        guard.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Lists recorded relevance feedback entries, optionally filtered by `session_id`.
+    pub fn list_relevance_feedback(&self, session_id: Option<&str>) -> Vec<RelevanceFeedbackEntry> {
+        let guard = self.feedback_log.read();
+        match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => guard
+                .iter()
+                .filter(|f| f.session_id == sid)
+                .cloned()
+                .collect(),
+            None => guard.clone(),
+        }
+    }
+
+    /// Runs ZENITH 5.0 Hybrid Pretrained (`apple-vision-featureprint-v2`) + RGB Pixel-Native
+    /// analysis on actual image bytes with explicit fallback reporting (never silent substitution).
+    pub async fn aci_encode_hybrid_image(
+        &self,
+        image_base64: &str,
+        caption: Option<&str>,
+    ) -> Result<
+        (
+            Option<PretrainedImageEncoding>,
+            Option<PixelVisualEvidence>,
+            Option<PixelCaptionAlignment>,
+            bool,
+            Option<String>,
+        ),
+        FabricError,
+    > {
+        use base64::Engine as _;
+        let trimmed = image_base64.trim();
+        let cleaned = trimmed
+            .split_once(";base64,")
+            .map(|(_, b)| b)
+            .unwrap_or(trimmed);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| FabricError::BadRequest(format!("invalid base64 image: {e}")))?;
+
+        let (pretrained, used_fallback, fallback_reason) = match self
+            .vision_client
+            .encode_image_bytes_pretrained(&bytes)
+            .await
+        {
+            Ok(enc) => (Some(enc), false, None),
+            Err(err) => (None, true, Some(err.to_string())),
+        };
+
+        // Complementary deterministic RGB pixel cross-check (for PNG inputs)
+        let pixel_evidence = RgbImageFrame::from_png_bytes(&bytes)
+            .ok()
+            .map(|frame| PixelVisualEncoder.encode_pixels(&frame).evidence);
+
+        let alignment = match (
+            &pixel_evidence,
+            caption.map(str::trim).filter(|c| !c.is_empty()),
+        ) {
+            (Some(ev), Some(cap)) => Some(verify_pixel_caption_alignment(ev, cap)),
+            _ => None,
+        };
+
+        Ok((
+            pretrained,
+            pixel_evidence,
+            alignment,
+            used_fallback,
+            fallback_reason,
+        ))
+    }
+
+    /// Decodes a real PNG image from base64 bytes, extracts 4x4 pixel-native patch tokens
+    /// & VISTA `int8` compression stats, and checks pixel-vs-caption alignment if a caption is given.
+    pub fn aci_analyze_png_pixels(
+        &self,
+        png_base64: &str,
+        caption: Option<&str>,
+    ) -> Result<
+        (
+            PixelVisualEvidence,
+            usize,
+            usize,
+            Option<PixelCaptionAlignment>,
+        ),
+        FabricError,
+    > {
+        use base64::Engine as _;
+        let cleaned = png_base64
+            .trim()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap_or(png_base64.trim());
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| FabricError::BadRequest(format!("invalid base64 PNG: {e}")))?;
+        let frame = RgbImageFrame::from_png_bytes(&bytes)?;
+        let rep = PixelVisualEncoder.encode_pixels(&frame);
+        let alignment = caption
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| verify_pixel_caption_alignment(&rep.evidence, c));
+        Ok((
+            rep.evidence,
+            rep.raw_patch_count,
+            rep.local_tokens.len(),
+            alignment,
+        ))
+    }
+
+    /// Reads a locally persisted `gpt-image-2.6-sunburst` PNG artifact by safe filename.
+    pub fn read_generated_png(&self, filename: &str) -> Result<Vec<u8>, FabricError> {
+        let valid = !filename.is_empty()
+            && filename.ends_with(".png")
+            && filename
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+        if !valid || filename.contains("..") {
+            return Err(FabricError::BadRequest(
+                "invalid generated image filename".to_string(),
+            ));
+        }
+        let dir = self.data_dir.as_deref().ok_or_else(|| {
+            FabricError::NotFound("generated image storage unavailable in memory mode".to_string())
+        })?;
+        let path = SunburstClient::generated_dir(dir).join(filename);
+        std::fs::read(&path)
+            .map_err(|_| FabricError::NotFound(format!("generated image '{filename}' not found")))
+    }
+
+    /// Returns the `gpt-image-2.6-sunburst` + `gpt-6-luna` hybrid model card, exact rate card, and telemetry.
+    pub fn hybrid_model_info(&self) -> HybridModelInfo {
+        let cfg = self.sunburst_config.read().clone();
+        let default_mode = *self.default_hybrid_mode.read();
+        let default_luna_policy = *self.default_luna_policy.read();
+        let telemetry = self.hybrid_telemetry.read().clone();
+        HybridModelInfo {
+            runtime: "HEAV3NS-MICRO v1.0.3 · Hybrid ML + Sunburst + Luna".to_string(),
+            model: cfg.model,
+            luna_model: LunaClient::resolve_luna_model(),
+            base_url: cfg.base_url,
+            api_key_configured: cfg.api_key.is_some(),
+            default_mode,
+            default_luna_policy,
+            pricing: SunburstPricing::sunburst_v2_6(),
+            telemetry,
+        }
+    }
+
+    /// Updates runtime configuration (API key in memory, base URL, default hybrid mode & Luna policy).
+    pub fn update_hybrid_config(&self, update: HybridConfigUpdate) -> HybridModelInfo {
+        {
+            let mut cfg = self.sunburst_config.write();
+            if update.clear_api_key.unwrap_or(false) {
+                cfg.api_key = None;
+            } else if let Some(key) = update.api_key {
+                let trimmed = key.trim().to_string();
+                if !trimmed.is_empty() {
+                    cfg.api_key = Some(trimmed);
+                }
+            }
+            if let Some(url) = update.base_url {
+                let trimmed = url.trim().trim_end_matches('/').to_string();
+                if !trimmed.is_empty() {
+                    cfg.base_url = trimmed;
+                }
+            }
+        }
+        if let Some(mode) = update.default_mode {
+            *self.default_hybrid_mode.write() = mode;
+        }
+        if let Some(policy) = update.default_luna_policy {
+            *self.default_luna_policy.write() = policy;
+        }
+        self.hybrid_model_info()
+    }
+
+    /// Executes a hybrid Traditional ML + `gpt-image-2.6-sunburst` interactive composition turn
+    /// orchestrated through the embedded `HEAV3NS-MICRO` harness.
+    pub async fn compose_hybrid(
+        &self,
+        req: HybridComposeRequest,
+    ) -> Result<HybridComposeResponse, FabricError> {
+        let started = Instant::now();
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(FabricError::BadRequest(
+                "prompt must not be empty".to_string(),
+            ));
+        }
+
+        let mode = req.mode.unwrap_or_else(|| *self.default_hybrid_mode.read());
+        let quality = SunburstQuality::parse_lossy(req.quality.as_deref());
+        let use_reference_image = req.use_reference_image.unwrap_or(true);
+
+        // 1. Ensure or create HEAV3NS-MICRO session
+        let session = match req.session_id.as_deref() {
+            Some(sid) if !sid.trim().is_empty() => match self.bridge.get_session(sid) {
+                Some(existing) => existing,
+                None => self.bridge.create_session(None),
+            },
+            _ => self.bridge.create_session(None),
+        };
+
+        let refine_with_context =
+            req.refine_from_session.unwrap_or(true) && !session.turns.is_empty();
+        let context_terms = if refine_with_context {
+            self.bridge.build_refinement_context(&session.session_id)
+        } else {
+            Vec::new()
+        };
+        let prior_layers = if refine_with_context {
+            self.bridge.last_composition_layers(&session.session_id)
+        } else {
+            None
+        };
+
+        // 2. Stage 1 — Local Traditional ML Retrieval & Grounding (Zero-Cost)
+        let index_arc = {
+            let current = self.index.read().clone();
+            if current.docs.is_empty() && self.progress.read().state != "building" {
+                let _ = self.rebuild_weights_from_ledger();
+                self.index.read().clone()
+            } else {
+                current
+            }
+        };
+
+        let ml_start = Instant::now();
+        let display_limit = req.limit.unwrap_or(1).clamp(1, 12);
+        // Retrieve at least 8 shard neighbors so the creative assistant can mine rich
+        // co-occurring lighting, camera, and atmosphere knowledge from the shards.
+        let query_params = WeightedQueryParams {
+            prompt: prompt.clone(),
+            context_terms: context_terms.clone(),
+            limit: display_limit.max(8),
+            deduplicate: true,
+            diversity_lambda: 0.78,
+            source_filter: None,
+            aspect_ratio: req.aspect_ratio.clone(),
+            style: req.style.clone(),
+            mood: req.mood.clone(),
+        };
+        let ml_output = index_arc.infer(&query_params)?;
+        let ml_ms = ml_start.elapsed().as_millis() as u64;
+
+        // 3. Stage 2 — Build prefix-cache-optimized Interactive Composition Plan
+        let plan_start = Instant::now();
+        let mut plan = build_composition_plan(
+            &prompt,
+            &ml_output,
+            prior_layers.as_ref(),
+            req.layers.as_ref(),
+            req.style.as_deref(),
+            req.mood.as_deref(),
+            req.aspect_ratio.as_deref(),
+            use_reference_image,
+        );
+        let plan_ms = plan_start.elapsed().as_millis() as u64;
+
+        // 3b. Stage 2b — Deterministic Escalation Gate (offload repeatable tasks to ML;
+        // escalate to `gpt-6-luna` via `/v1/responses` ONLY when genuinely necessary).
+        let cfg = self.sunburst_config.read().clone();
+        let luna_policy = req
+            .luna_policy
+            .unwrap_or_else(|| *self.default_luna_policy.read());
+        let directives = parse_chat_directives(&prompt);
+        let top_likeness = ml_output
+            .results
+            .first()
+            .map(|c| c.likeness_pct)
+            .unwrap_or(0.0);
+        let escalation = evaluate_luna_escalation(
+            &directives.cleaned_prompt,
+            plan.intent,
+            &directives,
+            req.layers.is_some(),
+            &plan.corpus_density,
+            top_likeness,
+            luna_policy,
+        );
+
+        let mut llm_escalated = false;
+        let mut llm_model: Option<String> = None;
+        let mut escalation_reason = escalation.reason.clone();
+
+        let luna_start = Instant::now();
+        if escalation.should_escalate {
+            let luna_cache_key = format!(
+                "{}:{:08x}:{}",
+                session.session_fingerprint,
+                fnv1a_32(prompt.as_bytes()),
+                plan.prefix_hash
+            );
+            let cached_advice = self
+                .luna_response_cache
+                .read()
+                .get(&luna_cache_key)
+                .cloned();
+
+            if let Some(advice) = cached_advice {
+                llm_escalated = false;
+                llm_model = Some(LunaClient::resolve_luna_model());
+                escalation_reason = format!(
+                    "{} (served from bounded local Luna cache — $0.00)",
+                    escalation.reason
+                );
+                plan.layers = merge_luna_advice_into_layers(&plan.layers, &advice);
+                if !advice.assistant_reply.trim().is_empty() {
+                    plan.assistant_reply = advice.assistant_reply;
+                }
+                if !advice.refinement_suggestions.is_empty() {
+                    plan.refinement_suggestions =
+                        advice.refinement_suggestions.into_iter().take(4).collect();
+                }
+                plan.composition_diff =
+                    compute_composition_diff(prior_layers.as_ref(), &plan.layers);
+            } else if cfg.api_key.is_some() {
+                let consult_req = LunaConsultRequest {
+                    user_prompt: prompt.clone(),
+                    layers: plan.layers.clone(),
+                    shard_boosts: plan.learned_prompt_boosts.clone(),
+                    escalation_reason: escalation.reason.clone(),
+                    session_cache_key: format!("dreambees-luna-{}", session.session_fingerprint),
+                };
+                match self.luna_client.consult(&cfg, &consult_req).await {
+                    Ok(luna_res) => {
+                        {
+                            let mut cache = self.luna_response_cache.write();
+                            if cache.len() >= 128 {
+                                cache.clear();
+                            }
+                            cache.insert(luna_cache_key, luna_res.advice.clone());
+                        }
+                        llm_escalated = true;
+                        llm_model = Some(luna_res.model);
+                        plan.layers = merge_luna_advice_into_layers(&plan.layers, &luna_res.advice);
+                        if !luna_res.advice.assistant_reply.trim().is_empty() {
+                            plan.assistant_reply = luna_res.advice.assistant_reply;
+                        }
+                        if !luna_res.advice.refinement_suggestions.is_empty() {
+                            plan.refinement_suggestions = luna_res
+                                .advice
+                                .refinement_suggestions
+                                .into_iter()
+                                .take(4)
+                                .collect();
+                        }
+                        plan.composition_diff =
+                            compute_composition_diff(prior_layers.as_ref(), &plan.layers);
+                        let neg_clause = if plan.layers.negative_constraints.is_empty() {
+                            "clean composition".to_string()
+                        } else {
+                            format!("avoid {}", plan.layers.negative_constraints.join(", "))
+                        };
+                        plan.stable_prefix = format!(
+                            "Dreambees Nova Sunburst Composition Harness | Style: {} | Lighting & Mood: {} | Framing: {} | Aspect: {} | Constraints: {}",
+                            plan.layers.style_medium,
+                            plan.layers.lighting_mood,
+                            plan.layers.camera_framing,
+                            plan.layers.aspect_ratio,
+                            neg_clause,
+                        );
+                        plan.prefix_hash =
+                            format!("{:08x}", fnv1a_32(plan.stable_prefix.as_bytes()));
+                        let env_clause = if plan.layers.environment.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" | Environment: {}", plan.layers.environment)
+                        };
+                        plan.dynamic_suffix =
+                            format!("Subject: {}{}", plan.layers.subject, env_clause);
+                        plan.composed_prompt =
+                            format!("{}\n{}", plan.stable_prefix, plan.dynamic_suffix);
+                    }
+                    Err(err) => {
+                        escalation_reason = format!(
+                            "{} (gpt-6-luna unavailable: {err} — served via shard-trained ML)",
+                            escalation.reason
+                        );
+                    }
+                }
+            } else {
+                escalation_reason = format!(
+                    "{} (no API key — served via shard-trained ML)",
+                    escalation.reason
+                );
+            }
+        }
+        let luna_ms = luna_start.elapsed().as_millis() as u64;
+
+        // Prefix-cache hit detection via HEAV3NS-MICRO session history & FNV-1a hash
+        let session_cache_key = format!(
+            "dreambees-{}-{:08x}",
+            session.session_fingerprint,
+            fnv1a_32(plan.stable_prefix.as_bytes())
+        );
+        let prefix_was_cached = self
+            .bridge
+            .has_seen_prefix_hash(&session.session_id, &plan.prefix_hash);
+        let ref_image_cached = plan
+            .layers
+            .reference_image_url
+            .as_deref()
+            .map(|url| {
+                self.bridge
+                    .has_seen_reference_image(&session.session_id, url)
+            })
+            .unwrap_or(false);
+
+        let prefix_tokens_est = estimate_text_tokens(&plan.stable_prefix) as u64;
+        let full_text_tokens_est = estimate_text_tokens(&plan.composed_prompt) as u64;
+        let cached_text_tokens_est = if prefix_was_cached {
+            prefix_tokens_est.min(full_text_tokens_est)
+        } else {
+            0
+        };
+        let has_ref_image = plan.layers.reference_image_url.is_some();
+        let image_input_tokens_est = estimate_sunburst_image_input_tokens(has_ref_image);
+        let cached_image_tokens_est = if ref_image_cached {
+            image_input_tokens_est
+        } else {
+            0
+        };
+        let image_output_tokens_est =
+            estimate_sunburst_image_output_tokens(Some(plan.layers.aspect_ratio.as_str()), quality);
+
+        let mut walkthrough = vec![
+            MicroRuntimeBridge::trace_step(
+                "ml_grounding",
+                EngineProgressPhase::Planning,
+                EngineProgressStatus::Completed,
+                "Traditional ML Grounding & Style/Mood Classification",
+                format!(
+                    "{} tokens, {} visual concepts, {} candidates scored across {} shards",
+                    ml_output.normalized_tokens.len(),
+                    ml_output.expanded_concepts.len(),
+                    ml_output.candidates_scored,
+                    ml_output.total_shards_loaded
+                ),
+                ml_ms,
+            ),
+            MicroRuntimeBridge::trace_step(
+                "composition_plan",
+                EngineProgressPhase::Planning,
+                EngineProgressStatus::Completed,
+                "Interactive Composition & Prefix-Cache Planner",
+                format!(
+                    "Prefix #{} ({} cached/{} text tokens, {} cached/{} image input tokens)",
+                    plan.prefix_hash,
+                    cached_text_tokens_est,
+                    full_text_tokens_est,
+                    cached_image_tokens_est,
+                    image_input_tokens_est
+                ),
+                plan_ms,
+            ),
+            MicroRuntimeBridge::trace_step(
+                "luna_escalation_gate",
+                EngineProgressPhase::Planning,
+                EngineProgressStatus::Completed,
+                if llm_escalated {
+                    "Escalated to gpt-6-luna (/v1/responses)"
+                } else {
+                    "Offloaded to Traditional ML (Zero-LLM)"
+                },
+                escalation_reason.clone(),
+                luna_ms,
+            ),
+        ];
+
+        // 4. Stage 3 — Route to gpt-image-2.6-sunburst or Local Traditional ML
+        let pricing = SunburstPricing::sunburst_v2_6();
+        let mut results = ml_output.results;
+        let mut executed_remote = false;
+        let mut fallback_reason: Option<String> = None;
+
+        let mut actual_text_in = full_text_tokens_est;
+        let mut actual_text_cached = cached_text_tokens_est;
+        let mut actual_img_in = image_input_tokens_est;
+        let mut actual_img_cached = cached_image_tokens_est;
+        let mut actual_img_out = image_output_tokens_est;
+
+        let should_call_remote = match mode {
+            HybridExecutionMode::LocalMl => false,
+            HybridExecutionMode::Hybrid => cfg.api_key.is_some(),
+            HybridExecutionMode::Sunburst => true,
+        };
+
+        let gen_start = Instant::now();
+        let hero = if should_call_remote {
+            let gen_req = SunburstGenerateRequest {
+                prompt: plan.composed_prompt.clone(),
+                aspect_ratio: Some(plan.layers.aspect_ratio.clone()),
+                quality,
+                prompt_cache_key: Some(session_cache_key),
+            };
+            match self
+                .sunburst_client
+                .generate_image(&cfg, &gen_req, self.data_dir.as_deref())
+                .await
+            {
+                Ok(generated) => {
+                    executed_remote = true;
+                    if let Some(t) = generated.usage.text_input_tokens {
+                        actual_text_in = t;
+                    }
+                    if let Some(tc) = generated.usage.text_cached_input_tokens {
+                        actual_text_cached = tc;
+                    }
+                    if let Some(ii) = generated.usage.image_input_tokens {
+                        actual_img_in = ii;
+                    }
+                    if let Some(ic) = generated.usage.image_cached_input_tokens {
+                        actual_img_cached = ic;
+                    }
+                    if let Some(io) = generated.usage.image_output_tokens {
+                        actual_img_out = io;
+                    }
+                    let gen_ms = gen_start.elapsed().as_millis() as u64;
+                    walkthrough.push(MicroRuntimeBridge::trace_step(
+                        "sunburst_generate",
+                        EngineProgressPhase::Tool,
+                        EngineProgressStatus::Completed,
+                        format!("Generated via {}", cfg.model),
+                        format!(
+                            "Rendered {} ({}) in {}ms",
+                            generated.image_id, plan.layers.aspect_ratio, gen_ms
+                        ),
+                        gen_ms,
+                    ));
+                    Some(WeightedInferenceCandidate {
+                        rank: 1,
+                        shard_id: 0,
+                        image_id: generated.image_id.clone(),
+                        creation_id: generated.image_id,
+                        original_url: generated.image_url.clone(),
+                        object_path: generated.image_url,
+                        source_provider: cfg.model.clone(),
+                        canonical_description: generated
+                            .revised_prompt
+                            .unwrap_or_else(|| plan.composed_prompt.clone()),
+                        original_prompt: Some(prompt.clone()),
+                        tags_preview: ml_output
+                            .expanded_concepts
+                            .iter()
+                            .take(6)
+                            .cloned()
+                            .collect(),
+                        source_count: 1,
+                        score: 1.0,
+                        likeness_pct: 100.0,
+                        breakdown: ScoreBreakdown::default(),
+                    })
+                }
+                Err(err) => {
+                    if mode == HybridExecutionMode::Sunburst {
+                        return Err(err);
+                    }
+                    fallback_reason = Some(err.to_string());
+                    let gen_ms = gen_start.elapsed().as_millis() as u64;
+                    walkthrough.push(MicroRuntimeBridge::trace_step(
+                        "sunburst_fallback",
+                        EngineProgressPhase::Verifying,
+                        EngineProgressStatus::Completed,
+                        "Local Traditional ML Fallback",
+                        format!("Remote Sunburst unavailable ({err}); served local ML grounding"),
+                        gen_ms,
+                    ));
+                    if results.is_empty() {
+                        None
+                    } else {
+                        Some(results.remove(0))
+                    }
+                }
+            }
+        } else {
+            if mode == HybridExecutionMode::Hybrid && cfg.api_key.is_none() {
+                fallback_reason = Some(
+                    "No OPENAI_API_KEY configured — serving instant zero-cost Traditional ML composition".to_string(),
+                );
+            }
+            walkthrough.push(MicroRuntimeBridge::trace_step(
+                "local_ml_compose",
+                EngineProgressPhase::Tool,
+                EngineProgressStatus::Completed,
+                "Zero-Cost Local Traditional ML Composition",
+                format!(
+                    "Synthesized interactive layers & grounded {} visual reference(s)",
+                    results.len()
+                ),
+                0,
+            ));
+            if results.is_empty() {
+                None
+            } else {
+                Some(results.remove(0))
+            }
+        };
+
+        let cost_breakdown = calculate_sunburst_cost(
+            pricing,
+            executed_remote,
+            actual_text_in,
+            actual_text_cached,
+            actual_img_in,
+            actual_img_cached,
+            actual_img_out,
+            plan.prefix_hash.clone(),
+        );
+
+        {
+            let mut tel = self.hybrid_telemetry.write();
+            tel.total_turns += 1;
+            if executed_remote {
+                tel.remote_sunburst_turns += 1;
+            } else {
+                tel.local_ml_turns += 1;
+            }
+            if llm_escalated {
+                tel.luna_escalated_turns += 1;
+            } else {
+                tel.ml_offloaded_turns += 1;
+            }
+            tel.ml_offload_pct = if tel.total_turns > 0 {
+                (tel.ml_offloaded_turns as f32 / tel.total_turns as f32) * 100.0
+            } else {
+                100.0
+            };
+            tel.cumulative_cost_usd += cost_breakdown.total_cost_usd;
+            tel.cumulative_cache_savings_usd += cost_breakdown.cache_savings_usd;
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        walkthrough.push(MicroRuntimeBridge::trace_step(
+            "present_hybrid",
+            EngineProgressPhase::Responding,
+            EngineProgressStatus::Completed,
+            "Deliver Hybrid Chat & Composition Turn",
+            format!(
+                "Backend: {} · Cost: ${:.5} · Saved: ${:.5}",
+                if executed_remote {
+                    cfg.model.as_str()
+                } else {
+                    "local_traditional_ml"
+                },
+                cost_breakdown.total_cost_usd,
+                cost_breakdown.cache_savings_usd
+            ),
+            total_ms,
+        ));
+
+        // Trim alternatives to the requested display count after shard knowledge mining
+        results.truncate(display_limit.saturating_sub(1));
+
+        let turn = MicroInferenceTurn {
+            turn_id: format!("mt_{}", uuid::Uuid::new_v4().simple()),
+            prompt,
+            refined_with_context: refine_with_context,
+            prompt_tokens_est: full_text_tokens_est as usize,
+            latency_ms: total_ms,
+            candidates_scored: ml_output.candidates_scored,
+            duplicates_collapsed: ml_output.duplicates_collapsed,
+            total_indexed_docs: ml_output.total_indexed_docs,
+            total_shards_loaded: ml_output.total_shards_loaded,
+            normalized_tokens: ml_output.normalized_tokens,
+            expanded_concepts: ml_output.expanded_concepts,
+            bigrams: ml_output.bigrams,
+            fuzzy_recoveries: ml_output.fuzzy_recoveries,
+            hero,
+            alternatives: results,
+            walkthrough,
+            execution_backend: Some(if executed_remote {
+                cfg.model.clone()
+            } else {
+                "local_traditional_ml".to_string()
+            }),
+            assistant_reply: Some(plan.assistant_reply),
+            composition: Some(plan.layers),
+            cost_breakdown: Some(cost_breakdown),
+            refinement_suggestions: plan.refinement_suggestions,
+            creative_intent: Some(plan.intent),
+            composition_diff: plan.composition_diff,
+            learned_prompt_boosts: plan.learned_prompt_boosts,
+            corpus_density: Some(plan.corpus_density),
+            llm_escalated,
+            llm_model,
+            escalation_reason: Some(escalation_reason),
+            created_at: Utc::now(),
+        };
+
+        let updated_session = self.bridge.record_turn(&session.session_id, turn.clone())?;
+
+        Ok(HybridComposeResponse {
+            session_id: updated_session.session_id,
+            session_title: updated_session.title,
+            session_fingerprint: updated_session.session_fingerprint,
+            runtime: "HEAV3NS-MICRO v1.0.3 · Hybrid Traditional ML + Sunburst".to_string(),
+            model: cfg.model,
+            mode_requested: mode,
+            executed_remote,
+            fallback_reason,
+            pricing,
+            turn,
         })
     }
 }
