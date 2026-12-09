@@ -11,6 +11,8 @@
 //! - Supports Text-to-Image cosine retrieval, Image-to-Image visual/semantic similarity,
 //!   and Rocchio contrastive query steering (`More like this` / `Less like this`).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::domain::ml::mood_classifier::detect_query_moods;
@@ -84,11 +86,17 @@ impl SemanticEmbedding {
     }
 }
 
-/// Deterministic FNV-1a 64-bit hash for reproducible cross-platform signed feature projection.
+/// Streaming zero-allocation FNV-1a 64-bit hash over `namespace:feature` in registers.
 #[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+fn fnv1a_64_namespaced(namespace: &[u8], feature: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
+    for &b in namespace {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= u64::from(b':');
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in feature {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -100,12 +108,7 @@ fn project_feature(vec: &mut [f32; EMBEDDING_DIM], namespace: &str, feature: &st
     if feature.is_empty() || weight == 0.0 {
         return;
     }
-    let mut key = Vec::with_capacity(namespace.len() + feature.len() + 1);
-    key.extend_from_slice(namespace.as_bytes());
-    key.push(b':');
-    key.extend_from_slice(feature.as_bytes());
-
-    let h1 = fnv1a_64(&key);
+    let h1 = fnv1a_64_namespaced(namespace.as_bytes(), feature.as_bytes());
     let idx1 = (h1 as usize) % EMBEDDING_DIM;
     let sign1 = if (h1 >> 63) == 0 { 1.0f32 } else { -1.0f32 };
     vec[idx1] += sign1 * weight;
@@ -253,6 +256,46 @@ impl SemanticEmbedder {
         }
         steered.normalize_in_place();
         steered
+    }
+}
+
+/// Epoch-bound O(1) document-ID lookup and contiguous 128-d semantic embedding matrix.
+/// Built once per `InvertedWeightIndex` weight epoch to eliminate per-query linear scans and
+/// redundant `SemanticEmbedder::embed_doc` recomputations on cold distinct queries.
+#[derive(Debug, Clone, Default)]
+pub struct CorpusSemanticAccelerator {
+    pub image_id_to_doc: HashMap<String, usize>,
+    pub doc_embeddings: Vec<SemanticEmbedding>,
+}
+
+impl CorpusSemanticAccelerator {
+    pub fn build(docs: &[CompactAssetMeta]) -> Self {
+        let mut image_id_to_doc = HashMap::with_capacity(docs.len());
+        let mut doc_embeddings = Vec::with_capacity(docs.len());
+        for (idx, doc) in docs.iter().enumerate() {
+            image_id_to_doc.insert(doc.image_id.clone(), idx);
+            doc_embeddings.push(SemanticEmbedder::embed_doc(doc));
+        }
+        Self {
+            image_id_to_doc,
+            doc_embeddings,
+        }
+    }
+
+    #[inline]
+    pub fn doc_index(&self, image_id: &str) -> Option<usize> {
+        self.image_id_to_doc.get(image_id).copied()
+    }
+
+    #[inline]
+    pub fn embedding_for_idx(&self, doc_idx: usize) -> Option<&SemanticEmbedding> {
+        self.doc_embeddings.get(doc_idx)
+    }
+
+    #[inline]
+    pub fn embedding_for_id(&self, image_id: &str) -> Option<&SemanticEmbedding> {
+        self.doc_index(image_id)
+            .and_then(|idx| self.doc_embeddings.get(idx))
     }
 }
 

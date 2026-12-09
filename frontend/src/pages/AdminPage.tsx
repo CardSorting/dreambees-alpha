@@ -6,7 +6,6 @@ import { useStore } from "../context/StoreContext";
 import {
   formatMoney,
   type Order,
-  type PersistenceStats,
   type Product,
   type Promotion,
   type StorePage,
@@ -14,16 +13,12 @@ import {
 
 export function AdminPage() {
   const { user, store, refreshStore, notify } = useStore();
-  const [tab, setTab] = useState<"products" | "orders" | "promos" | "pages" | "kernel">("products");
+  const [tab, setTab] = useState<"products" | "orders" | "promos" | "pages" | "settings">("products");
 
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [promos, setPromos] = useState<Promotion[]>([]);
   const [pages, setPages] = useState<StorePage[]>([]);
-  const [stats, setStats] = useState<{
-    persistence: PersistenceStats;
-    storage: { objects: number; bytes: number };
-  } | null>(null);
 
   // New product form
   const [sku, setSku] = useState("");
@@ -69,18 +64,16 @@ export function AdminPage() {
 
   const loadAll = useCallback(async () => {
     if (user?.role !== "admin") return;
-    const [p, o, pr, pg, st] = await Promise.all([
+    const [p, o, pr, pg] = await Promise.all([
       api.adminListProducts(),
       api.adminListOrders(),
       api.adminListPromotions(),
       api.adminListPages(),
-      api.adminStats(),
     ]);
     setProducts(p.products);
     setOrders(o.orders);
     setPromos(pr.promotions);
     setPages(pg.pages);
-    setStats(st);
   }, [user]);
 
   useEffect(() => {
@@ -239,10 +232,10 @@ export function AdminPage() {
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div>
           <h1 className="text-3xl font-bold text-slate-900">Store Admin</h1>
-          <p className="text-sm text-slate-500">Single-tenant catalog, orders, HEAV3NS-PRESS, & WAL kernel</p>
+          <p className="text-sm text-slate-500">Single-tenant catalog, orders, HEAV3NS-PRESS, &amp; store settings</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {(["products", "orders", "promos", "pages", "kernel"] as const).map((t) => (
+          {(["products", "orders", "promos", "pages", "settings"] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -555,13 +548,13 @@ export function AdminPage() {
         </div>
       )}
 
-      {tab === "kernel" && (
+      {tab === "settings" && (
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-white p-6">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-3">
               <h2 className="font-bold text-slate-900 flex items-center gap-2">
                 <Database className="h-4 w-4 text-amber-600" />
-                D1Ledger WAL & R2 Kernel
+                Storage Maintenance
               </h2>
               <button
                 type="button"
@@ -572,34 +565,9 @@ export function AdminPage() {
                 Compact WAL
               </button>
             </div>
-            {stats && (
-              <dl className="grid grid-cols-2 gap-3 text-xs">
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">Durability Mode</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.persistence.durability_mode}</dd>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">Authoritative Seq</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.persistence.authoritative_seq}</dd>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">Pending WAL Records</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.persistence.wal_records}</dd>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">Compactions</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.persistence.compactions}</dd>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">R2 CAS Objects</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.storage.objects}</dd>
-                </div>
-                <div className="rounded-lg bg-slate-50 p-3">
-                  <dt className="text-slate-500">EWMA Commit (µs)</dt>
-                  <dd className="font-mono font-semibold text-slate-900 mt-0.5">{stats.persistence.ewma_commit_us}</dd>
-                </div>
-              </dl>
-            )}
+            <p className="text-xs text-slate-500">
+              Flush pending write-ahead log entries into a fresh snapshot on demand.
+            </p>
           </div>
 
           <form onSubmit={handleSaveStore} className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -18,7 +19,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
-use crate::core::{HybridComposeRequest, HybridConfigUpdate, PseudoInferenceRequest, StoreService};
+use crate::core::{
+    AlphaCapabilityAdapter, HybridComposeRequest, HybridConfigUpdate, PseudoInferenceRequest,
+    StoreService,
+};
 use crate::domain::{
     AciDiscoveryQuery, AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest,
     CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError,
@@ -26,13 +30,17 @@ use crate::domain::{
     UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest, UpsertMediaAssetRequest,
     UpsertPageRequest, UserRole, ValidatePromoRequest,
 };
+use crate::plumbing::crypto::sha256_hex;
 use crate::plumbing::sync::SlidingWindowRateLimiter;
+use crate::ui::capability_middleware::capability_isolation_middleware;
+use crate::ui::media_stream::serve_generated_png;
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: StoreService,
+    pub capability: Arc<AlphaCapabilityAdapter>,
     pub limiter: Arc<SlidingWindowRateLimiter>,
 }
 
@@ -114,8 +122,10 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 pub fn build_router(store: StoreService) -> Router {
+    let capability = store.capability().clone();
     let state = AppState {
         store,
+        capability,
         limiter: Arc::new(SlidingWindowRateLimiter::new()),
     };
     let cors = build_cors_layer();
@@ -304,6 +314,10 @@ pub fn build_router(store: StoreService) -> Router {
         .route("/api/admin/lookup/stats", get(admin_lookup_stats_handler))
         .route("/api/admin/lookup/batch", post(admin_lookup_batch_handler))
         .route("/api/admin/lookup/eval", post(admin_lookup_eval_handler))
+        .layer(middleware::from_fn_with_state(
+            state.capability.clone(),
+            capability_isolation_middleware,
+        ))
         .with_state(state);
 
     let frontend_dir = std::env::var("DREAMBEES_FRONTEND_DIR")
@@ -331,6 +345,15 @@ async fn missing_frontend_handler() -> impl IntoResponse {
         StatusCode::OK,
         Html("<h1>Dreambees Omega API</h1><p>Frontend build not found at <code>frontend/dist</code>. Run <code>cd frontend && npm run build</code> or start Vite dev server.</p>"),
     )
+}
+
+fn json_bytes_response(bytes: Arc<[u8]>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from(bytes.to_vec()),
+    )
+        .into_response()
 }
 
 fn map_error(err: FabricError) -> Response {
@@ -455,20 +478,39 @@ async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn get_store_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let config = state.store.get_store_config();
-    let pages: Vec<_> = state
-        .store
-        .list_pages(false)
-        .into_iter()
-        .map(|p| json!({ "slug": p.slug, "title": p.title, "updated_at": p.updated_at }))
-        .collect();
-    Json(json!({ "store": config, "pages": pages }))
+async fn get_store_handler(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    match state
+        .capability
+        .execute_storefront_json("store", move || async move {
+            let config = store.get_store_config();
+            let pages: Vec<_> = store
+                .list_pages(false)
+                .into_iter()
+                .map(|p| json!({ "slug": p.slug, "title": p.title, "updated_at": p.updated_at }))
+                .collect();
+            Ok(json!({ "store": config, "pages": pages }))
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn get_page_handler(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
-    match state.store.get_page(&slug, false) {
-        Ok(page) => Json(page).into_response(),
+    let key = format!("page:{slug}");
+    let store = state.store.clone();
+    let slug_owned = slug.clone();
+    match state
+        .capability
+        .execute_storefront_json(
+            &key,
+            move || async move { store.get_page(&slug_owned, false) },
+        )
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -482,16 +524,41 @@ struct CatalogQuery {
 async fn list_catalog_handler(
     State(state): State<AppState>,
     Query(q): Query<CatalogQuery>,
-) -> impl IntoResponse {
-    let products = state
-        .store
-        .list_products(false, q.category.as_deref(), q.q.as_deref());
-    Json(json!({ "products": products }))
+) -> Response {
+    let key = format!(
+        "catalog:{}:{}",
+        q.category.as_deref().unwrap_or(""),
+        q.q.as_deref().unwrap_or("")
+    );
+    let store = state.store.clone();
+    let category = q.category.clone();
+    let query = q.q.clone();
+    match state
+        .capability
+        .execute_storefront_json(&key, move || async move {
+            let products = store.list_products(false, category.as_deref(), query.as_deref());
+            Ok(json!({ "products": products }))
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn get_product_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.store.get_product(&id, false) {
-        Ok(prod) => Json(prod).into_response(),
+    let key = format!("product:{id}");
+    let store = state.store.clone();
+    let id_owned = id.clone();
+    match state
+        .capability
+        .execute_storefront_json(
+            &key,
+            move || async move { store.get_product(&id_owned, false) },
+        )
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -966,8 +1033,18 @@ async fn lookup_get_handler(
 ) -> Response {
     let prompt = params.q.unwrap_or_default();
     let limit = params.limit.unwrap_or(10);
-    match state.store.lookup_kernel().lookup(&prompt, limit) {
-        Ok(resp) => Json(resp).into_response(),
+    let key = format!("{}:{limit}", prompt.trim());
+    let kernel = state.store.lookup_kernel();
+    match state
+        .capability
+        .execute_lookup_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || kernel.lookup(&prompt, limit))
+                .await
+                .map_err(|e| FabricError::Internal(format!("lookup task failed: {e}")))?
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -977,8 +1054,19 @@ async fn lookup_post_handler(
     Json(req): Json<LookupPostReq>,
 ) -> Response {
     let limit = req.limit.unwrap_or(10);
-    match state.store.lookup_kernel().lookup(&req.prompt, limit) {
-        Ok(resp) => Json(resp).into_response(),
+    let prompt = req.prompt;
+    let key = format!("{}:{limit}", prompt.trim());
+    let kernel = state.store.lookup_kernel();
+    match state
+        .capability
+        .execute_lookup_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || kernel.lookup(&prompt, limit))
+                .await
+                .map_err(|e| FabricError::Internal(format!("lookup task failed: {e}")))?
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -1039,9 +1127,11 @@ async fn admin_rebuild_lookup_handler(
     if let Err(e) = require_admin(&state.store, &headers) {
         return map_error(e);
     }
-    match state.store.lookup_kernel().rebuild_index() {
-        Ok(rebuilt) => Json(json!({ "rebuilt": rebuilt })).into_response(),
-        Err(e) => map_error(e),
+    let kernel = state.store.lookup_kernel();
+    match tokio::task::spawn_blocking(move || kernel.rebuild_index()).await {
+        Ok(Ok(rebuilt)) => Json(json!({ "rebuilt": rebuilt })).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("rebuild task failed: {e}"))),
     }
 }
 
@@ -1098,13 +1188,12 @@ async fn admin_lookup_eval_handler(
         return map_error(e);
     }
     let k = req.k.unwrap_or(5);
-    match state
-        .store
-        .lookup_kernel()
-        .evaluate_retrieval(&req.cases, k)
-    {
-        Ok(report) => Json(report).into_response(),
-        Err(e) => map_error(e),
+    let cases = req.cases;
+    let kernel = state.store.lookup_kernel();
+    match tokio::task::spawn_blocking(move || kernel.evaluate_retrieval(&cases, k)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("eval task failed: {e}"))),
     }
 }
 
@@ -1127,9 +1216,11 @@ async fn micro_infer_handler(
     State(state): State<AppState>,
     Json(req): Json<PseudoInferenceRequest>,
 ) -> Response {
-    match state.store.micro_engine().infer(req) {
-        Ok(resp) => Json(resp).into_response(),
-        Err(e) => map_error(e),
+    let engine = state.store.micro_engine().clone();
+    match tokio::task::spawn_blocking(move || engine.infer(req)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("infer task failed: {e}"))),
     }
 }
 
@@ -1212,13 +1303,37 @@ async fn micro_weights_status_handler(State(state): State<AppState>) -> Response
 }
 
 async fn micro_styles_handler(State(state): State<AppState>) -> Response {
-    let styles = state.store.micro_engine().available_styles();
-    Json(json!({ "styles": styles })).into_response()
+    let engine = state.store.micro_engine().clone();
+    match state
+        .capability
+        .execute_retrieval_json("styles", move || async move {
+            let styles = tokio::task::spawn_blocking(move || engine.available_styles())
+                .await
+                .map_err(|e| FabricError::Internal(format!("styles task failed: {e}")))?;
+            Ok(json!({ "styles": styles }))
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn micro_moods_handler(State(state): State<AppState>) -> Response {
-    let moods = state.store.micro_engine().available_moods();
-    Json(json!({ "moods": moods })).into_response()
+    let engine = state.store.micro_engine().clone();
+    match state
+        .capability
+        .execute_retrieval_json("moods", move || async move {
+            let moods = tokio::task::spawn_blocking(move || engine.available_moods())
+                .await
+                .map_err(|e| FabricError::Internal(format!("moods task failed: {e}")))?;
+            Ok(json!({ "moods": moods }))
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn micro_weights_rebuild_handler(
@@ -1228,17 +1343,23 @@ async fn micro_weights_rebuild_handler(
     let max_shards = body.as_ref().and_then(|Json(b)| b.max_shards);
     let sync = body.as_ref().and_then(|Json(b)| b.sync).unwrap_or(false);
     if sync {
-        match state
-            .store
-            .micro_engine()
-            .rebuild_weights_sync(max_shards, true)
+        let engine = state.store.micro_engine().clone();
+        match tokio::task::spawn_blocking(move || {
+            let stats = engine.rebuild_weights_sync(max_shards, true)?;
+            let status = engine.weights_status();
+            Ok::<_, FabricError>((status, stats))
+        })
+        .await
         {
-            Ok(stats) => Json(json!({
-                "status": state.store.micro_engine().weights_status(),
+            Ok(Ok((status, stats))) => Json(json!({
+                "status": status,
                 "stats": stats
             }))
             .into_response(),
-            Err(e) => map_error(e),
+            Ok(Err(e)) => map_error(e),
+            Err(e) => map_error(FabricError::Internal(format!(
+                "weights rebuild task failed: {e}"
+            ))),
         }
     } else {
         let status = state.store.micro_engine().trigger_rebuild_async(max_shards);
@@ -1270,17 +1391,15 @@ async fn micro_hybrid_config_handler(
 async fn micro_generated_image_handler(
     State(state): State<AppState>,
     Path(filename): Path<String>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Response {
-    match state.store.micro_engine().read_generated_png(&filename) {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "image/png"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            bytes,
-        )
-            .into_response(),
+    let path = match state.store.micro_engine().generated_image_path(&filename) {
+        Ok(p) => p,
+        Err(e) => return map_error(e),
+    };
+    match serve_generated_png(&state.capability, path, &filename, &method, &headers).await {
+        Ok(resp) => resp,
         Err(e) => map_error(e),
     }
 }
@@ -1300,8 +1419,18 @@ async fn micro_aci_discover_handler(
     State(state): State<AppState>,
     Json(req): Json<AciDiscoveryQuery>,
 ) -> Response {
-    match state.store.micro_engine().aci_discover(&req) {
-        Ok(resp) => Json(resp).into_response(),
+    let key = format!("discover:{}", sha256_hex(format!("{req:?}").as_bytes()));
+    let engine = state.store.micro_engine().clone();
+    match state
+        .capability
+        .execute_retrieval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_discover(&req))
+                .await
+                .map_err(|e| FabricError::Internal(format!("discover task failed: {e}")))?
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -1310,12 +1439,20 @@ async fn micro_aci_similar_handler(
     State(state): State<AppState>,
     Json(req): Json<AciSimilarReq>,
 ) -> Response {
+    let limit = req.limit.unwrap_or(8);
+    let key = format!("similar:{}:{limit}", req.image_id.trim());
+    let engine = state.store.micro_engine().clone();
+    let image_id = req.image_id;
     match state
-        .store
-        .micro_engine()
-        .aci_find_similar(&req.image_id, req.limit.unwrap_or(8))
+        .capability
+        .execute_retrieval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_find_similar(&image_id, limit))
+                .await
+                .map_err(|e| FabricError::Internal(format!("similar task failed: {e}")))?
+        })
+        .await
     {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -1324,8 +1461,18 @@ async fn micro_aci_understand_handler(
     State(state): State<AppState>,
     Path(image_id): Path<String>,
 ) -> Response {
-    match state.store.micro_engine().aci_understand_image(&image_id) {
-        Ok(resp) => Json(resp).into_response(),
+    let key = format!("understand:{}", image_id.trim());
+    let engine = state.store.micro_engine().clone();
+    match state
+        .capability
+        .execute_retrieval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_understand_image(&image_id))
+                .await
+                .map_err(|e| FabricError::Internal(format!("understand task failed: {e}")))?
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -1334,15 +1481,39 @@ async fn micro_aci_eval_handler(
     State(state): State<AppState>,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
-    Json(state.store.micro_engine().aci_run_eval(q.k.unwrap_or(3))).into_response()
+    let k = q.k.unwrap_or(3);
+    let key = format!("eval:{k}");
+    let engine = state.store.micro_engine().clone();
+    let bytes = state
+        .capability
+        .execute_eval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_run_eval(k))
+                .await
+                .unwrap_or_else(|_| crate::domain::AciRetrievalEvaluator::run_standard_benchmark(k))
+        })
+        .await;
+    json_bytes_response(bytes)
 }
 
 async fn micro_aci_compose_retrieve_handler(
     State(state): State<AppState>,
     Json(req): Json<crate::domain::ComposedRetrievalRequest>,
 ) -> Response {
-    match state.store.micro_engine().aci_compose_retrieve(&req) {
-        Ok(resp) => Json(resp).into_response(),
+    let key = format!(
+        "compose_retrieve:{}",
+        sha256_hex(format!("{req:?}").as_bytes())
+    );
+    let engine = state.store.micro_engine().clone();
+    match state
+        .capability
+        .execute_retrieval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_compose_retrieve(&req))
+                .await
+                .map_err(|e| FabricError::Internal(format!("compose_retrieve task failed: {e}")))?
+        })
+        .await
+    {
+        Ok(bytes) => json_bytes_response(bytes),
         Err(e) => map_error(e),
     }
 }
@@ -1351,39 +1522,58 @@ async fn micro_aci_ablation_handler(
     State(state): State<AppState>,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
-    Json(
-        state
-            .store
-            .micro_engine()
-            .aci_run_ablation(q.k.unwrap_or(3)),
-    )
-    .into_response()
+    let k = q.k.unwrap_or(3);
+    let key = format!("ablation:{k}");
+    let engine = state.store.micro_engine().clone();
+    let bytes = state
+        .capability
+        .execute_eval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_run_ablation(k))
+                .await
+                .unwrap_or_else(|_| {
+                    crate::domain::AciRetrievalEvaluator::run_zenith2_ablation_benchmark(k)
+                })
+        })
+        .await;
+    json_bytes_response(bytes)
 }
 
 async fn micro_aci_zenith3_eval_handler(
     State(state): State<AppState>,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
-    Json(
-        state
-            .store
-            .micro_engine()
-            .aci_run_zenith3_eval(q.k.unwrap_or(3)),
-    )
-    .into_response()
+    let k = q.k.unwrap_or(3);
+    let key = format!("zenith3:{k}");
+    let engine = state.store.micro_engine().clone();
+    let bytes = state
+        .capability
+        .execute_eval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_run_zenith3_eval(k))
+                .await
+                .unwrap_or_else(|_| {
+                    crate::domain::AciRetrievalEvaluator::run_zenith3_hard_benchmark(k)
+                })
+        })
+        .await;
+    json_bytes_response(bytes)
 }
 
 async fn micro_aci_zenith4_eval_handler(
     State(state): State<AppState>,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
-    Json(
-        state
-            .store
-            .micro_engine()
-            .aci_run_zenith4_audit(q.k.unwrap_or(3)),
-    )
-    .into_response()
+    let k = q.k.unwrap_or(3);
+    let key = format!("zenith4:{k}");
+    let engine = state.store.micro_engine().clone();
+    let bytes = state
+        .capability
+        .execute_eval_json(&key, move || async move {
+            tokio::task::spawn_blocking(move || engine.aci_run_zenith4_audit(k))
+                .await
+                .unwrap_or_else(|_| crate::domain::AciRetrievalEvaluator::run_zenith4_audit(k))
+        })
+        .await;
+    json_bytes_response(bytes)
 }
 
 async fn micro_aci_vision_status_handler(State(state): State<AppState>) -> Response {
@@ -1561,18 +1751,22 @@ async fn micro_aci_pixel_analyze_handler(
     State(state): State<AppState>,
     Json(req): Json<PixelAnalyzeReq>,
 ) -> Response {
-    match state
-        .store
-        .micro_engine()
-        .aci_analyze_png_pixels(&req.png_base64, req.caption.as_deref())
+    let engine = state.store.micro_engine().clone();
+    match tokio::task::spawn_blocking(move || {
+        engine.aci_analyze_png_pixels(&req.png_base64, req.caption.as_deref())
+    })
+    .await
     {
-        Ok((evidence, raw_patches, vista_merged_tokens, caption_alignment)) => Json(json!({
+        Ok(Ok((evidence, raw_patches, vista_merged_tokens, caption_alignment))) => Json(json!({
             "evidence": evidence,
             "raw_patch_count": raw_patches,
             "vista_merged_token_count": vista_merged_tokens,
             "caption_alignment": caption_alignment,
         }))
         .into_response(),
-        Err(e) => map_error(e),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!(
+            "pixel_analyze task failed: {e}"
+        ))),
     }
 }

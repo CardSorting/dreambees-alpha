@@ -11,7 +11,8 @@ use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
     build_derived_index, discover_mage_urls_in_text, parse_mage_url, AnnotationProvenance,
     BatchIngestItemResult, BatchIngestReport, DerivedRetrievalIndex, ExtractionStatus, FabricError,
-    MediaAssetRecord, SourceReference, UpsertMediaAssetRequest, LOOKUP_SCHEMA_VERSION,
+    IAlphaCapabilityAdapter, MediaAssetRecord, SourceReference, UpsertMediaAssetRequest,
+    LOOKUP_SCHEMA_VERSION,
 };
 use crate::ledger::{LedgerState, LedgerWalEntry};
 use crate::plumbing::crypto::sha256_hex;
@@ -190,12 +191,14 @@ impl GalxLookupKernel {
         let now = Utc::now();
         let empty_assets = std::collections::HashMap::new();
         let empty_hashes = std::collections::HashMap::new();
-        self.ledger.commit(|state, seq| {
+        let res = self.ledger.commit(|state, seq| {
             let (record, _) =
                 prepare_media_record(state, &empty_assets, &empty_hashes, req.clone(), now)?;
             let out = record.clone();
             Ok((LedgerWalEntry::UpsertMediaAsset { seq, asset: record }, out))
-        })
+        })?;
+        self.capability.bump_lookup_epoch();
+        Ok(res)
     }
 
     /// Resumable, per-item fault-tolerant batch ingestion committed in a single WAL batch entry
@@ -275,7 +278,10 @@ impl GalxLookupKernel {
         });
 
         match commit_res {
-            Ok(report) => report,
+            Ok(report) => {
+                self.capability.bump_lookup_epoch();
+                report
+            }
             Err(e) => BatchIngestReport {
                 total_submitted,
                 failed_count: total_submitted,

@@ -3,7 +3,6 @@ import type {
   Cart,
   Order,
   PageSummary,
-  PersistenceStats,
   Product,
   Promotion,
   PublicUser,
@@ -226,10 +225,6 @@ export const api = {
     apiFetch<{ deleted: boolean }>(`/api/admin/pages/${encodeURIComponent(slug)}`, {
       method: "DELETE",
     }),
-  adminStats: () =>
-    apiFetch<{ persistence: PersistenceStats; storage: { objects: number; bytes: number } }>(
-      "/api/admin/stats",
-    ),
   adminCompact: () =>
     apiFetch<{ compacted: boolean }>("/api/admin/compact", { method: "POST" }),
 };

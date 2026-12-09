@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::ml::embeddings::SemanticEmbedder;
+use crate::domain::ml::embeddings::{CorpusSemanticAccelerator, SemanticEmbedder};
 use crate::domain::ml::multi_vector::{
     late_interaction_maxsim, FacetGroundingMatch, MultiVectorEncoder, MultiVectorVisualRep,
     VisualFacetKind, VisualToken, MULTIVECTOR_MODEL_ID, MULTIVECTOR_MODEL_VERSION,
@@ -423,6 +423,22 @@ impl ComposedRetrievalEngine {
         index: &InvertedWeightIndex,
         req: &ComposedRetrievalRequest,
     ) -> Result<ComposedRetrievalResult, FabricError> {
+        Self::retrieve_inner(index, None, req)
+    }
+
+    pub fn retrieve_accelerated(
+        index: &InvertedWeightIndex,
+        accel: &CorpusSemanticAccelerator,
+        req: &ComposedRetrievalRequest,
+    ) -> Result<ComposedRetrievalResult, FabricError> {
+        Self::retrieve_inner(index, Some(accel), req)
+    }
+
+    fn retrieve_inner(
+        index: &InvertedWeightIndex,
+        accel: Option<&CorpusSemanticAccelerator>,
+        req: &ComposedRetrievalRequest,
+    ) -> Result<ComposedRetrievalResult, FabricError> {
         let instruction = req.instruction.trim();
         if instruction.is_empty() && req.reference_image_id.is_none() {
             return Err(FabricError::BadRequest(
@@ -432,21 +448,30 @@ impl ComposedRetrievalEngine {
 
         let limit = req.limit.unwrap_or(10).clamp(1, 32);
 
-        // 1. Resolve reference image multi-vector representation (if composed retrieval)
-        let ref_doc = match req.reference_image_id.as_deref() {
+        // 1. Resolve reference image multi-vector representation (O(1) via accelerator when available)
+        let (ref_doc, ref_doc_idx) = match req.reference_image_id.as_deref() {
             Some(ref_id) if !ref_id.trim().is_empty() => {
-                let doc = index
-                    .docs
-                    .iter()
-                    .find(|d| d.image_id == ref_id)
-                    .ok_or_else(|| {
+                if let Some(a) = accel {
+                    let idx = a.doc_index(ref_id).ok_or_else(|| {
                         FabricError::NotFound(format!(
                             "reference image '{ref_id}' not found in index"
                         ))
                     })?;
-                Some(doc)
+                    (Some(&index.docs[idx]), Some(idx))
+                } else {
+                    let doc = index
+                        .docs
+                        .iter()
+                        .find(|d| d.image_id == ref_id)
+                        .ok_or_else(|| {
+                            FabricError::NotFound(format!(
+                                "reference image '{ref_id}' not found in index"
+                            ))
+                        })?;
+                    (Some(doc), None)
+                }
             }
-            _ => None,
+            _ => (None, None),
         };
 
         let ref_rep = ref_doc.map(MultiVectorEncoder::encode_doc);
@@ -505,7 +530,11 @@ impl ComposedRetrievalEngine {
             .collect();
 
         // Filter out reference image itself, excluded terms, and near-duplicate reference copies
-        let ref_global_vec = ref_doc.map(SemanticEmbedder::embed_doc);
+        let ref_global_vec = match (accel, ref_doc_idx, ref_doc) {
+            (Some(a), Some(idx), _) => a.embedding_for_idx(idx).cloned(),
+            (_, _, Some(doc)) => Some(SemanticEmbedder::embed_doc(doc)),
+            _ => None,
+        };
         let filtered_candidates: Vec<WeightedInferenceCandidate> = coarse_out
             .results
             .into_iter()
@@ -513,8 +542,16 @@ impl ComposedRetrievalEngine {
             .filter(|c| {
                 if structured_intent.exclude_near_duplicates {
                     if let Some(ref rv) = ref_global_vec {
-                        let cv = SemanticEmbedder::embed_text(&c.canonical_description, None, None);
-                        if rv.cosine(&cv) > 0.90 {
+                        let sim = if let Some(cv) =
+                            accel.and_then(|a| a.embedding_for_id(&c.image_id))
+                        {
+                            rv.cosine(cv)
+                        } else {
+                            let cv =
+                                SemanticEmbedder::embed_text(&c.canonical_description, None, None);
+                            rv.cosine(&cv)
+                        };
+                        if sim > 0.90 {
                             return false;
                         }
                     }
@@ -592,8 +629,13 @@ impl ComposedRetrievalEngine {
                     cand.original_prompt.as_deref().unwrap_or(""),
                     cand.tags_preview.join(" ")
                 );
-                let global_vec = SemanticEmbedder::embed_text(&doc_text, None, None);
-                let global_cos = global_query_vec.cosine(&global_vec).max(0.0);
+                let global_cos =
+                    if let Some(cv) = accel.and_then(|a| a.embedding_for_id(&cand.image_id)) {
+                        global_query_vec.cosine(cv).max(0.0)
+                    } else {
+                        let global_vec = SemanticEmbedder::embed_text(&doc_text, None, None);
+                        global_query_vec.cosine(&global_vec).max(0.0)
+                    };
 
                 let doc_mv = MultiVectorEncoder::encode_text(&doc_text, None, None);
                 let li = late_interaction_maxsim(&composed_query_rep, &doc_mv);

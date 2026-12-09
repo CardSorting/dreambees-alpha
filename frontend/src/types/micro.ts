@@ -223,17 +223,6 @@ export interface HybridComposeResponse {
   turn: MicroInferenceTurn;
 }
 
-export interface HybridTelemetry {
-  total_turns: number;
-  remote_sunburst_turns: number;
-  local_ml_turns: number;
-  luna_escalated_turns: number;
-  ml_offloaded_turns: number;
-  ml_offload_pct: number;
-  cumulative_cost_usd: number;
-  cumulative_cache_savings_usd: number;
-}
-
 export interface HybridModelInfo {
   runtime: string;
   model: string;
@@ -243,7 +232,6 @@ export interface HybridModelInfo {
   default_mode: HybridExecutionMode;
   default_luna_policy: LunaEscalationPolicy;
   pricing: SunburstPricing;
-  telemetry: HybridTelemetry;
 }
 
 export interface HybridConfigUpdate {

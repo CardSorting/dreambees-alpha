@@ -2,13 +2,15 @@
 //! Core `GalxLookupKernel` struct, query execution, asset CRUD, index rebuild, and corpus stats.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use chrono::Utc;
 
+use crate::core::capability_adapter::AlphaCapabilityAdapter;
 use crate::domain::{
     build_derived_index, canonicalize_concepts, normalize_prompt, parse_mage_url,
     score_query_against_asset, seed_media_asset_record, CorpusStats, ExtractionStatus, FabricError,
-    LookupMatch, LookupResponse, MageAssetTrace, MediaAssetRecord,
+    IAlphaCapabilityAdapter, LookupMatch, LookupResponse, MageAssetTrace, MediaAssetRecord,
 };
 use crate::ledger::{D1Ledger, LedgerWalEntry, PersistenceStats};
 use crate::storage::R2ObjectStore;
@@ -17,11 +19,28 @@ use crate::storage::R2ObjectStore;
 pub struct GalxLookupKernel {
     pub(crate) ledger: D1Ledger,
     pub(crate) r2: R2ObjectStore,
+    pub(crate) capability: Arc<AlphaCapabilityAdapter>,
 }
 
 impl GalxLookupKernel {
     pub fn new(ledger: D1Ledger, r2: R2ObjectStore) -> Self {
-        Self { ledger, r2 }
+        Self::new_with_capability(ledger, r2, Arc::new(AlphaCapabilityAdapter::new()))
+    }
+
+    pub fn new_with_capability(
+        ledger: D1Ledger,
+        r2: R2ObjectStore,
+        capability: Arc<AlphaCapabilityAdapter>,
+    ) -> Self {
+        Self {
+            ledger,
+            r2,
+            capability,
+        }
+    }
+
+    pub fn capability(&self) -> &Arc<AlphaCapabilityAdapter> {
+        &self.capability
     }
 
     pub fn set_auto_compact(&self, enabled: bool) {
@@ -41,6 +60,7 @@ impl GalxLookupKernel {
         let seed = seed_media_asset_record(Utc::now());
         self.ledger
             .commit(|_, seq| Ok((LedgerWalEntry::UpsertMediaAsset { seq, asset: seed }, ())))?;
+        self.capability.bump_lookup_epoch();
         Ok(true)
     }
 
@@ -140,7 +160,9 @@ impl GalxLookupKernel {
                 },
                 (),
             ))
-        })
+        })?;
+        self.capability.bump_lookup_epoch();
+        Ok(())
     }
 
     /// Regenerates derived similarity indexes for all non-failed assets in batches
@@ -173,6 +195,7 @@ impl GalxLookupKernel {
                 ))
             })?;
         }
+        self.capability.bump_lookup_epoch();
         Ok(rebuilt)
     }
 

@@ -2536,29 +2536,6 @@ export function MicroStudioPage() {
                   </span>
                 </div>
 
-                {weightsStatus && (
-                  <div className="mb-5 grid grid-cols-2 gap-3 rounded-[10px] border border-[#303132] bg-[#202122] p-4 sm:grid-cols-3">
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Indexed Images</div>
-                      <div className="mt-1 font-mono text-[18px] font-semibold text-[#f3f0ec]">
-                        {weightsStatus.stats.total_docs.toLocaleString()}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Vocabulary</div>
-                      <div className="mt-1 font-mono text-[18px] font-semibold text-[#f3f0ec]">
-                        {weightsStatus.stats.vocab_size.toLocaleString()}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Status</div>
-                      <div className="mt-1 text-[15px] font-semibold text-[#b0d3bb]">
-                        Local · Ready
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 <button
                   type="button"
                   onClick={() => void handleRebuildIndex()}
@@ -2652,37 +2629,6 @@ export function MicroStudioPage() {
                     </tbody>
                   </table>
                 </div>
-
-                {hybridModel && (
-                  <div className="mb-5 grid grid-cols-2 gap-3 rounded-[10px] border border-[#303132] bg-[#202122] p-4 sm:grid-cols-4">
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Hybrid Turns</div>
-                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#f3f0ec]">
-                        {hybridModel.telemetry.total_turns}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">ML Offload Rate</div>
-                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#b0d3bb]">
-                        {hybridModel.telemetry.total_turns > 0
-                          ? `${Math.round(hybridModel.telemetry.ml_offload_pct)}%`
-                          : "100%"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Session Spend</div>
-                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#f3f0ec]">
-                        ${hybridModel.telemetry.cumulative_cost_usd.toFixed(4)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-[#a19e9c]">Cache + ML Savings</div>
-                      <div className="mt-1 font-mono text-[17px] font-semibold text-[#b0d3bb]">
-                        ${hybridModel.telemetry.cumulative_cache_savings_usd.toFixed(4)}
-                      </div>
-                    </div>
-                  </div>
-                )}
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="block">

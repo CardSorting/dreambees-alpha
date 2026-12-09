@@ -7,14 +7,15 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use heav3ns_press::plumbing::slug::slugify;
 use uuid::Uuid;
 
+use crate::core::capability_adapter::AlphaCapabilityAdapter;
 use crate::domain::{
     AddCartItemRequest, AdjustInventoryRequest, AuthResponse, Cart, CartItem, CartStatus,
     ChangePasswordRequest, CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest,
-    DiscountType, FabricError, FulfillOrderRequest, LoginRequest, Order, OrderItem, OrderStatus,
-    Product, ProductStatus, PromoValidationResult, Promotion, PublicUser, RegisterRequest,
-    StoreConfig, StorePage, TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest,
-    UpdateStoreConfigRequest, UpsertPageRequest, UserAccount, UserRole, UserSession,
-    ValidatePromoRequest,
+    DiscountType, FabricError, FulfillOrderRequest, IAlphaCapabilityAdapter, LoginRequest, Order,
+    OrderItem, OrderStatus, Product, ProductStatus, PromoValidationResult, Promotion, PublicUser,
+    RegisterRequest, StoreConfig, StorePage, TransitionOrderRequest, UpdateCartItemRequest,
+    UpdateProductRequest, UpdateStoreConfigRequest, UpsertPageRequest, UserAccount, UserRole,
+    UserSession, ValidatePromoRequest,
 };
 use crate::infrastructure::PressBridge;
 use crate::ledger::{
@@ -34,6 +35,7 @@ pub struct StoreService {
     ledger: D1Ledger,
     r2: R2ObjectStore,
     press: PressBridge,
+    capability: std::sync::Arc<AlphaCapabilityAdapter>,
     micro_engine: crate::core::PseudoInferenceEngine,
     cart_locks: std::sync::Arc<StripedLocks<128>>,
     login_failures: SharedState<HashMap<String, (u32, DateTime<Utc>)>>,
@@ -50,16 +52,41 @@ impl StoreService {
         press: PressBridge,
         data_dir: Option<std::path::PathBuf>,
     ) -> Self {
-        let kernel = crate::core::GalxLookupKernel::new(ledger.clone(), r2.clone());
+        Self::new_with_capability(
+            ledger,
+            r2,
+            press,
+            data_dir,
+            std::sync::Arc::new(AlphaCapabilityAdapter::new()),
+        )
+    }
+
+    pub fn new_with_capability(
+        ledger: D1Ledger,
+        r2: R2ObjectStore,
+        press: PressBridge,
+        data_dir: Option<std::path::PathBuf>,
+        capability: std::sync::Arc<AlphaCapabilityAdapter>,
+    ) -> Self {
+        let kernel = crate::core::GalxLookupKernel::new_with_capability(
+            ledger.clone(),
+            r2.clone(),
+            capability.clone(),
+        );
         let micro_engine = crate::core::PseudoInferenceEngine::new(kernel, data_dir);
         Self {
             ledger,
             r2,
             press,
+            capability,
             micro_engine,
             cart_locks: std::sync::Arc::new(StripedLocks::new()),
             login_failures: SharedState::default(),
         }
+    }
+
+    pub fn capability(&self) -> &std::sync::Arc<AlphaCapabilityAdapter> {
+        &self.capability
     }
 
     pub fn micro_engine(&self) -> &crate::core::PseudoInferenceEngine {
@@ -79,7 +106,11 @@ impl StoreService {
     }
 
     pub fn lookup_kernel(&self) -> crate::core::GalxLookupKernel {
-        crate::core::GalxLookupKernel::new(self.ledger.clone(), self.r2.clone())
+        crate::core::GalxLookupKernel::new_with_capability(
+            self.ledger.clone(),
+            self.r2.clone(),
+            self.capability.clone(),
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -94,70 +125,74 @@ impl StoreService {
         &self,
         req: UpdateStoreConfigRequest,
     ) -> Result<StoreConfig, FabricError> {
-        self.ledger.commit(|state, seq| {
-            let mut cfg = state.store_config.clone();
-            if let Some(v) = req.store_name {
-                let t = v.trim();
-                if t.is_empty() {
-                    return Err(FabricError::BadRequest(
-                        "store_name cannot be empty".to_string(),
-                    ));
+        self.ledger
+            .commit(|state, seq| {
+                let mut cfg = state.store_config.clone();
+                if let Some(v) = req.store_name {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        return Err(FabricError::BadRequest(
+                            "store_name cannot be empty".to_string(),
+                        ));
+                    }
+                    cfg.store_name = t.to_string();
                 }
-                cfg.store_name = t.to_string();
-            }
-            if let Some(v) = req.tagline {
-                cfg.tagline = v.trim().to_string();
-            }
-            if let Some(v) = req.description {
-                cfg.description = v.trim().to_string();
-            }
-            if let Some(v) = req.currency {
-                let c = v.trim().to_ascii_uppercase();
-                if c.len() != 3 {
-                    return Err(FabricError::BadRequest(
-                        "currency must be 3-letter ISO code".to_string(),
-                    ));
+                if let Some(v) = req.tagline {
+                    cfg.tagline = v.trim().to_string();
                 }
-                cfg.currency = c;
-            }
-            if let Some(v) = req.hero_title {
-                cfg.hero_title = v.trim().to_string();
-            }
-            if let Some(v) = req.hero_subtitle {
-                cfg.hero_subtitle = v.trim().to_string();
-            }
-            if let Some(v) = req.accent_color {
-                cfg.accent_color = v.trim().to_string();
-            }
-            if let Some(v) = req.support_email {
-                cfg.support_email = v.trim().to_string();
-            }
-            if let Some(v) = req.shipping_flat_rate_cents {
-                cfg.shipping_flat_rate_cents = v;
-            }
-            if let Some(v) = req.free_shipping_threshold_cents {
-                cfg.free_shipping_threshold_cents = v;
-            }
-            if let Some(v) = req.tax_rate_bps {
-                if v > 5000 {
-                    return Err(FabricError::BadRequest(
-                        "tax_rate_bps cannot exceed 5000 (50%)".to_string(),
-                    ));
+                if let Some(v) = req.description {
+                    cfg.description = v.trim().to_string();
                 }
-                cfg.tax_rate_bps = v;
-            }
-            if let Some(v) = req.published {
-                cfg.published = v;
-            }
-            cfg.updated_at = Utc::now();
-            Ok((
-                LedgerWalEntry::UpdateStoreConfig {
-                    seq,
-                    config: cfg.clone(),
-                },
-                cfg,
-            ))
-        })
+                if let Some(v) = req.currency {
+                    let c = v.trim().to_ascii_uppercase();
+                    if c.len() != 3 {
+                        return Err(FabricError::BadRequest(
+                            "currency must be 3-letter ISO code".to_string(),
+                        ));
+                    }
+                    cfg.currency = c;
+                }
+                if let Some(v) = req.hero_title {
+                    cfg.hero_title = v.trim().to_string();
+                }
+                if let Some(v) = req.hero_subtitle {
+                    cfg.hero_subtitle = v.trim().to_string();
+                }
+                if let Some(v) = req.accent_color {
+                    cfg.accent_color = v.trim().to_string();
+                }
+                if let Some(v) = req.support_email {
+                    cfg.support_email = v.trim().to_string();
+                }
+                if let Some(v) = req.shipping_flat_rate_cents {
+                    cfg.shipping_flat_rate_cents = v;
+                }
+                if let Some(v) = req.free_shipping_threshold_cents {
+                    cfg.free_shipping_threshold_cents = v;
+                }
+                if let Some(v) = req.tax_rate_bps {
+                    if v > 5000 {
+                        return Err(FabricError::BadRequest(
+                            "tax_rate_bps cannot exceed 5000 (50%)".to_string(),
+                        ));
+                    }
+                    cfg.tax_rate_bps = v;
+                }
+                if let Some(v) = req.published {
+                    cfg.published = v;
+                }
+                cfg.updated_at = Utc::now();
+                Ok((
+                    LedgerWalEntry::UpdateStoreConfig {
+                        seq,
+                        config: cfg.clone(),
+                    },
+                    cfg,
+                ))
+            })
+            .inspect(|_| {
+                self.capability.bump_store_epoch();
+            })
     }
 
     pub fn list_pages(&self, include_unpublished: bool) -> Vec<StorePage> {
@@ -175,11 +210,17 @@ impl StoreService {
     }
 
     pub fn upsert_page(&self, req: UpsertPageRequest) -> Result<StorePage, FabricError> {
-        self.press.upsert_page(req)
+        let page = self.press.upsert_page(req)?;
+        self.capability.bump_store_epoch();
+        Ok(page)
     }
 
     pub fn delete_page(&self, slug: &str) -> Result<bool, FabricError> {
-        self.press.delete_page(slug)
+        let deleted = self.press.delete_page(slug)?;
+        if deleted {
+            self.capability.bump_store_epoch();
+        }
+        Ok(deleted)
     }
 
     // -------------------------------------------------------------------------
@@ -496,51 +537,55 @@ impl StoreService {
             .unwrap_or_else(|| slugify(&title));
 
         let now = Utc::now();
-        self.ledger.commit(|state, seq| {
-            if state
-                .products
-                .values()
-                .any(|p| p.sku.eq_ignore_ascii_case(&sku))
-            {
-                return Err(FabricError::Conflict(format!("SKU '{sku}' already exists")));
-            }
-            let mut unique_slug = slug.clone();
-            let mut suffix = 2u32;
-            while state.products.values().any(|p| p.slug == unique_slug) {
-                unique_slug = format!("{slug}-{suffix}");
-                suffix += 1;
-            }
-            let product = Product {
-                id: format!("prod_{}", Uuid::new_v4().simple()),
-                sku,
-                title,
-                slug: unique_slug,
-                description: req.description.trim().to_string(),
-                category: if req.category.trim().is_empty() {
-                    "General".to_string()
-                } else {
-                    req.category.trim().to_string()
-                },
-                price_cents: req.price_cents,
-                compare_at_price_cents: req.compare_at_price_cents,
-                currency: state.store_config.currency.clone(),
-                stock_quantity: req.stock_quantity,
-                reserved_quantity: 0,
-                image_url: req.image_url,
-                tags: req.tags,
-                status: req.status.unwrap_or(ProductStatus::Active),
-                featured: req.featured,
-                created_at: now,
-                updated_at: now,
-            };
-            Ok((
-                LedgerWalEntry::UpsertProduct {
-                    seq,
-                    product: product.clone(),
-                },
-                product,
-            ))
-        })
+        self.ledger
+            .commit(|state, seq| {
+                if state
+                    .products
+                    .values()
+                    .any(|p| p.sku.eq_ignore_ascii_case(&sku))
+                {
+                    return Err(FabricError::Conflict(format!("SKU '{sku}' already exists")));
+                }
+                let mut unique_slug = slug.clone();
+                let mut suffix = 2u32;
+                while state.products.values().any(|p| p.slug == unique_slug) {
+                    unique_slug = format!("{slug}-{suffix}");
+                    suffix += 1;
+                }
+                let product = Product {
+                    id: format!("prod_{}", Uuid::new_v4().simple()),
+                    sku,
+                    title,
+                    slug: unique_slug,
+                    description: req.description.trim().to_string(),
+                    category: if req.category.trim().is_empty() {
+                        "General".to_string()
+                    } else {
+                        req.category.trim().to_string()
+                    },
+                    price_cents: req.price_cents,
+                    compare_at_price_cents: req.compare_at_price_cents,
+                    currency: state.store_config.currency.clone(),
+                    stock_quantity: req.stock_quantity,
+                    reserved_quantity: 0,
+                    image_url: req.image_url,
+                    tags: req.tags,
+                    status: req.status.unwrap_or(ProductStatus::Active),
+                    featured: req.featured,
+                    created_at: now,
+                    updated_at: now,
+                };
+                Ok((
+                    LedgerWalEntry::UpsertProduct {
+                        seq,
+                        product: product.clone(),
+                    },
+                    product,
+                ))
+            })
+            .inspect(|_| {
+                self.capability.bump_store_epoch();
+            })
     }
 
     pub fn update_product(
@@ -548,96 +593,109 @@ impl StoreService {
         id: &str,
         req: UpdateProductRequest,
     ) -> Result<Product, FabricError> {
-        self.ledger.commit(|state, seq| {
-            let mut prod = state
-                .products
-                .get(id)
-                .cloned()
-                .ok_or_else(|| FabricError::NotFound(format!("product '{id}' not found")))?;
-            if let Some(v) = req.title {
-                let t = v.trim();
-                if t.is_empty() {
-                    return Err(FabricError::BadRequest("title cannot be empty".to_string()));
+        self.ledger
+            .commit(|state, seq| {
+                let mut prod =
+                    state.products.get(id).cloned().ok_or_else(|| {
+                        FabricError::NotFound(format!("product '{id}' not found"))
+                    })?;
+                if let Some(v) = req.title {
+                    let t = v.trim();
+                    if t.is_empty() {
+                        return Err(FabricError::BadRequest("title cannot be empty".to_string()));
+                    }
+                    prod.title = t.to_string();
                 }
-                prod.title = t.to_string();
-            }
-            if let Some(v) = req.description {
-                prod.description = v.trim().to_string();
-            }
-            if let Some(v) = req.category {
-                prod.category = v.trim().to_string();
-            }
-            if let Some(v) = req.price_cents {
-                prod.price_cents = v;
-            }
-            if let Some(v) = req.compare_at_price_cents {
-                prod.compare_at_price_cents = Some(v);
-            }
-            if let Some(v) = req.stock_quantity {
-                prod.stock_quantity = v;
-            }
-            if let Some(ref v) = req.image_url {
-                Self::validate_image_url(&Some(v.clone()))?;
-                prod.image_url = Some(v.clone());
-            }
-            if let Some(v) = req.tags {
-                prod.tags = v;
-            }
-            if let Some(v) = req.status {
-                prod.status = v;
-            }
-            if let Some(v) = req.featured {
-                prod.featured = v;
-            }
-            prod.updated_at = Utc::now();
-            Ok((
-                LedgerWalEntry::UpsertProduct {
-                    seq,
-                    product: prod.clone(),
-                },
-                prod,
-            ))
-        })
+                if let Some(v) = req.description {
+                    prod.description = v.trim().to_string();
+                }
+                if let Some(v) = req.category {
+                    prod.category = v.trim().to_string();
+                }
+                if let Some(v) = req.price_cents {
+                    prod.price_cents = v;
+                }
+                if let Some(v) = req.compare_at_price_cents {
+                    prod.compare_at_price_cents = Some(v);
+                }
+                if let Some(v) = req.stock_quantity {
+                    prod.stock_quantity = v;
+                }
+                if let Some(ref v) = req.image_url {
+                    Self::validate_image_url(&Some(v.clone()))?;
+                    prod.image_url = Some(v.clone());
+                }
+                if let Some(v) = req.tags {
+                    prod.tags = v;
+                }
+                if let Some(v) = req.status {
+                    prod.status = v;
+                }
+                if let Some(v) = req.featured {
+                    prod.featured = v;
+                }
+                prod.updated_at = Utc::now();
+                Ok((
+                    LedgerWalEntry::UpsertProduct {
+                        seq,
+                        product: prod.clone(),
+                    },
+                    prod,
+                ))
+            })
+            .inspect(|_| {
+                self.capability.bump_store_epoch();
+            })
     }
 
     pub fn adjust_inventory(&self, req: AdjustInventoryRequest) -> Result<Product, FabricError> {
-        self.ledger.commit(|state, seq| {
-            let mut prod = state
-                .products
-                .get(&req.product_id)
-                .cloned()
-                .ok_or_else(|| {
-                    FabricError::NotFound(format!("product '{}' not found", req.product_id))
-                })?;
-            let next_stock = (prod.stock_quantity as i64) + (req.delta as i64);
-            if next_stock < 0 {
-                return Err(FabricError::BadRequest(
-                    "inventory cannot go below zero".to_string(),
-                ));
-            }
-            prod.stock_quantity = next_stock as u32;
-            prod.updated_at = Utc::now();
-            Ok((
-                LedgerWalEntry::UpsertProduct {
-                    seq,
-                    product: prod.clone(),
-                },
-                prod,
-            ))
-        })
+        self.ledger
+            .commit(|state, seq| {
+                let mut prod = state
+                    .products
+                    .get(&req.product_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        FabricError::NotFound(format!("product '{}' not found", req.product_id))
+                    })?;
+                let next_stock = (prod.stock_quantity as i64) + (req.delta as i64);
+                if next_stock < 0 {
+                    return Err(FabricError::BadRequest(
+                        "inventory cannot go below zero".to_string(),
+                    ));
+                }
+                prod.stock_quantity = next_stock as u32;
+                prod.updated_at = Utc::now();
+                Ok((
+                    LedgerWalEntry::UpsertProduct {
+                        seq,
+                        product: prod.clone(),
+                    },
+                    prod,
+                ))
+            })
+            .inspect(|_| {
+                self.capability.bump_store_epoch();
+            })
     }
 
     pub fn delete_product(&self, id: &str) -> Result<bool, FabricError> {
-        self.ledger.commit(|state, seq| {
-            let existed = state.products.contains_key(id);
-            Ok((
-                LedgerWalEntry::DeleteProduct {
-                    seq,
-                    product_id: id.to_string(),
-                },
-                existed,
-            ))
-        })
+        self.ledger
+            .commit(|state, seq| {
+                let existed = state.products.contains_key(id);
+                Ok((
+                    LedgerWalEntry::DeleteProduct {
+                        seq,
+                        product_id: id.to_string(),
+                    },
+                    existed,
+                ))
+            })
+            .inspect(|existed| {
+                if *existed {
+                    self.capability.bump_store_epoch();
+                }
+            })
     }
 
     // -------------------------------------------------------------------------
@@ -1063,114 +1121,122 @@ impl StoreService {
             }
         }
 
-        self.ledger.commit(|state, seq| {
-            if let Some(ref idem) = req.idempotency_key {
-                if let Some(oid) = state.committed_tx_outcomes.get(idem) {
-                    if let Some(existing) = state.orders.get(oid) {
-                        return Err(FabricError::Conflict(format!(
-                            "duplicate checkout idempotency_key for order {}",
-                            existing.order_number
-                        )));
+        self.ledger
+            .commit(|state, seq| {
+                if let Some(ref idem) = req.idempotency_key {
+                    if let Some(oid) = state.committed_tx_outcomes.get(idem) {
+                        if let Some(existing) = state.orders.get(oid) {
+                            return Err(FabricError::Conflict(format!(
+                                "duplicate checkout idempotency_key for order {}",
+                                existing.order_number
+                            )));
+                        }
                     }
                 }
-            }
 
-            let mut cart = state
-                .carts
-                .get(owner_key)
-                .cloned()
-                .ok_or_else(|| FabricError::BadRequest("cart is empty".to_string()))?;
-            if cart.items.is_empty() {
-                return Err(FabricError::BadRequest("cart is empty".to_string()));
-            }
-            if let Some(code) = req.promo_code.clone() {
-                let trimmed = code.trim().to_string();
-                if !trimmed.is_empty() {
-                    let subtotal: u64 = cart
-                        .items
-                        .iter()
-                        .map(|i| i.unit_price_cents.saturating_mul(i.quantity as u64))
-                        .sum();
-                    let (valid_code, _) = Self::compute_discount(state, Some(&trimmed), subtotal);
-                    if valid_code.is_none() {
+                let mut cart = state
+                    .carts
+                    .get(owner_key)
+                    .cloned()
+                    .ok_or_else(|| FabricError::BadRequest("cart is empty".to_string()))?;
+                if cart.items.is_empty() {
+                    return Err(FabricError::BadRequest("cart is empty".to_string()));
+                }
+                if let Some(code) = req.promo_code.clone() {
+                    let trimmed = code.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let subtotal: u64 = cart
+                            .items
+                            .iter()
+                            .map(|i| i.unit_price_cents.saturating_mul(i.quantity as u64))
+                            .sum();
+                        let (valid_code, _) =
+                            Self::compute_discount(state, Some(&trimmed), subtotal);
+                        if valid_code.is_none() {
+                            return Err(FabricError::BadRequest(format!(
+                                "promotion code '{trimmed}' is invalid or ineligible"
+                            )));
+                        }
+                        cart.promo_code = valid_code;
+                    }
+                }
+
+                let mut order_items = Vec::with_capacity(cart.items.len());
+                for item in &cart.items {
+                    let prod = state.products.get(&item.product_id).ok_or_else(|| {
+                        FabricError::NotFound(format!(
+                            "product '{}' no longer exists",
+                            item.product_id
+                        ))
+                    })?;
+                    if prod.status != ProductStatus::Active {
                         return Err(FabricError::BadRequest(format!(
-                            "promotion code '{trimmed}' is invalid or ineligible"
+                            "product '{}' is no longer active",
+                            prod.title
                         )));
                     }
-                    cart.promo_code = valid_code;
+                    if item.quantity > prod.available_quantity() {
+                        return Err(FabricError::Conflict(format!(
+                            "insufficient stock for '{}': requested {}, available {}",
+                            prod.title,
+                            item.quantity,
+                            prod.available_quantity()
+                        )));
+                    }
+                    order_items.push(OrderItem {
+                        product_id: prod.id.clone(),
+                        sku: prod.sku.clone(),
+                        title: prod.title.clone(),
+                        unit_price_cents: prod.price_cents,
+                        quantity: item.quantity,
+                        line_total_cents: prod.price_cents.saturating_mul(item.quantity as u64),
+                    });
                 }
-            }
 
-            let mut order_items = Vec::with_capacity(cart.items.len());
-            for item in &cart.items {
-                let prod = state.products.get(&item.product_id).ok_or_else(|| {
-                    FabricError::NotFound(format!("product '{}' no longer exists", item.product_id))
-                })?;
-                if prod.status != ProductStatus::Active {
-                    return Err(FabricError::BadRequest(format!(
-                        "product '{}' is no longer active",
-                        prod.title
-                    )));
+                Self::recalculate_cart(state, &mut cart);
+                let now = Utc::now();
+                let mut order_number = generate_order_number();
+                while state.order_number_index.contains_key(&order_number) {
+                    order_number = generate_order_number();
                 }
-                if item.quantity > prod.available_quantity() {
-                    return Err(FabricError::Conflict(format!(
-                        "insufficient stock for '{}': requested {}, available {}",
-                        prod.title,
-                        item.quantity,
-                        prod.available_quantity()
-                    )));
-                }
-                order_items.push(OrderItem {
-                    product_id: prod.id.clone(),
-                    sku: prod.sku.clone(),
-                    title: prod.title.clone(),
-                    unit_price_cents: prod.price_cents,
-                    quantity: item.quantity,
-                    line_total_cents: prod.price_cents.saturating_mul(item.quantity as u64),
-                });
-            }
+                let order = Order {
+                    id: format!("ord_{}", Uuid::new_v4().simple()),
+                    order_number,
+                    user_id,
+                    customer_email: email,
+                    customer_name: name,
+                    shipping_address: req.shipping_address,
+                    items: order_items,
+                    promo_code: cart.promo_code.clone(),
+                    subtotal_cents: cart.subtotal_cents,
+                    discount_cents: cart.discount_cents,
+                    shipping_cents: cart.shipping_cents,
+                    tax_cents: cart.tax_cents,
+                    total_cents: cart.total_cents,
+                    currency: cart.currency.clone(),
+                    status: OrderStatus::Paid,
+                    tracking_number: None,
+                    carrier: None,
+                    notes: req.notes,
+                    idempotency_key: req.idempotency_key.clone(),
+                    created_at: now,
+                    updated_at: now,
+                };
 
-            Self::recalculate_cart(state, &mut cart);
-            let now = Utc::now();
-            let mut order_number = generate_order_number();
-            while state.order_number_index.contains_key(&order_number) {
-                order_number = generate_order_number();
-            }
-            let order = Order {
-                id: format!("ord_{}", Uuid::new_v4().simple()),
-                order_number,
-                user_id,
-                customer_email: email,
-                customer_name: name,
-                shipping_address: req.shipping_address,
-                items: order_items,
-                promo_code: cart.promo_code.clone(),
-                subtotal_cents: cart.subtotal_cents,
-                discount_cents: cart.discount_cents,
-                shipping_cents: cart.shipping_cents,
-                tax_cents: cart.tax_cents,
-                total_cents: cart.total_cents,
-                currency: cart.currency.clone(),
-                status: OrderStatus::Paid,
-                tracking_number: None,
-                carrier: None,
-                notes: req.notes,
-                idempotency_key: req.idempotency_key.clone(),
-                created_at: now,
-                updated_at: now,
-            };
-
-            Ok((
-                LedgerWalEntry::RecordCheckout {
-                    seq,
-                    order: order.clone(),
-                    cart_owner_key: owner_key.to_string(),
-                    promo_code: cart.promo_code,
-                    idempotency_key: req.idempotency_key,
-                },
-                order,
-            ))
-        })
+                Ok((
+                    LedgerWalEntry::RecordCheckout {
+                        seq,
+                        order: order.clone(),
+                        cart_owner_key: owner_key.to_string(),
+                        promo_code: cart.promo_code,
+                        idempotency_key: req.idempotency_key,
+                    },
+                    order,
+                ))
+            })
+            .inspect(|_| {
+                self.capability.bump_store_epoch();
+            })
     }
 
     // -------------------------------------------------------------------------

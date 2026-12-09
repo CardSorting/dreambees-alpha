@@ -2,7 +2,6 @@
 //! Zero-LLM Pseudo-Inference orchestration powered by embedded HEAV3NS-MICRO
 //! and direct `GLXB` shard traditional ML weights.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,6 +11,8 @@ use heav3ns_micro::session::{estimate_text_tokens, fnv1a_32};
 use heav3ns_micro::{EngineProgressPhase, EngineProgressStatus};
 use serde::{Deserialize, Serialize};
 
+use crate::core::capability_adapter::epoch_cache::EpochBoundedLru;
+use crate::core::capability_adapter::AlphaCapabilityAdapter;
 use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
     build_composition_plan, calculate_sunburst_cost, compute_composition_diff,
@@ -20,14 +21,15 @@ use crate::domain::{
     parse_chat_directives, region_aware_learned_maxsim, verify_pixel_caption_alignment,
     AciComparativeEvalReport, AciDiscoveryEngine, AciDiscoveryQuery, AciDiscoveryResult,
     AciRetrievalEvaluator, ComposedRetrievalEngine, ComposedRetrievalRequest,
-    ComposedRetrievalResult, CompositionLayerPatch, CrossModalSpaceContract, FabricError,
-    HybridExecutionMode, InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch,
-    LunaEscalationPolicy, MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder,
-    PixelVisualEvidence, RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame,
-    ScoreBreakdown, SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing,
-    SunburstQuality, VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord,
-    WeightIndexBuilder, WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate,
-    WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
+    ComposedRetrievalResult, CompositionLayerPatch, CorpusSemanticAccelerator,
+    CrossModalSpaceContract, FabricError, HybridExecutionMode, IAlphaCapabilityAdapter,
+    InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch, LunaEscalationPolicy,
+    MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder, PixelVisualEvidence,
+    RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame, ScoreBreakdown,
+    SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing, SunburstQuality,
+    VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord, WeightIndexBuilder,
+    WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate, WeightedQueryParams,
+    Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
 };
 use crate::infrastructure::{
     build_weights_from_r2_shards, load_cached_weights, save_cached_weights, weight_cache_path,
@@ -200,8 +202,10 @@ pub struct CrossModalSearchResponse {
 #[derive(Clone)]
 pub struct PseudoInferenceEngine {
     index: SharedState<Arc<InvertedWeightIndex>>,
+    semantic_accel: SharedState<Arc<CorpusSemanticAccelerator>>,
     bridge: MicroRuntimeBridge,
     kernel: GalxLookupKernel,
+    capability: Arc<AlphaCapabilityAdapter>,
     data_dir: Option<PathBuf>,
     progress: SharedState<BuildProgress>,
     sunburst_client: SunburstClient,
@@ -211,7 +215,7 @@ pub struct PseudoInferenceEngine {
     default_hybrid_mode: SharedState<HybridExecutionMode>,
     default_luna_policy: SharedState<LunaEscalationPolicy>,
     hybrid_telemetry: SharedState<HybridTelemetry>,
-    luna_response_cache: SharedState<HashMap<String, crate::domain::LunaCreativeAdvice>>,
+    luna_response_cache: Arc<EpochBoundedLru<crate::domain::LunaCreativeAdvice>>,
     feedback_log: SharedState<Vec<RelevanceFeedbackEntry>>,
     cross_modal_index: SharedState<Vec<IndexedCrossModalAsset>>,
 }
@@ -222,10 +226,13 @@ impl PseudoInferenceEngine {
     /// - Else if `data_dir` has `r2/lookup/shards`, builds weights directly from shards in a background thread.
     /// - Else builds weights eagerly from `D1Ledger` (ideal for `--in-memory` and tests).
     pub fn new(kernel: GalxLookupKernel, data_dir: Option<PathBuf>) -> Self {
+        let capability = kernel.capability().clone();
         let engine = Self {
             index: SharedState::new(Arc::new(InvertedWeightIndex::default())),
+            semantic_accel: SharedState::new(Arc::new(CorpusSemanticAccelerator::default())),
             bridge: MicroRuntimeBridge::with_persistence(data_dir.as_deref()),
             kernel,
+            capability,
             data_dir: data_dir.clone(),
             progress: SharedState::new(BuildProgress {
                 state: "initializing".to_string(),
@@ -238,7 +245,7 @@ impl PseudoInferenceEngine {
             default_hybrid_mode: SharedState::new(HybridExecutionMode::Hybrid),
             default_luna_policy: SharedState::new(LunaEscalationPolicy::Auto),
             hybrid_telemetry: SharedState::new(HybridTelemetry::default()),
-            luna_response_cache: SharedState::new(HashMap::new()),
+            luna_response_cache: Arc::new(EpochBoundedLru::new(128, 2 * 1024 * 1024)),
             feedback_log: SharedState::new(Vec::new()),
             cross_modal_index: SharedState::new(Vec::new()),
         };
@@ -257,7 +264,10 @@ impl PseudoInferenceEngine {
                     if let Ok(Some(cached)) = load_cached_weights(&dir) {
                         let doc_count = cached.docs.len();
                         let shard_count = cached.total_shards_loaded;
+                        let accel = Arc::new(CorpusSemanticAccelerator::build(&cached.docs));
                         *engine_bg.index.write() = Arc::new(cached);
+                        *engine_bg.semantic_accel.write() = accel;
+                        engine_bg.capability.bump_weight_epoch();
                         let mut p = engine_bg.progress.write();
                         p.state = "ready".to_string();
                         p.shards_processed = shard_count;
@@ -291,7 +301,10 @@ impl PseudoInferenceEngine {
         }
         let built = builder.finalize(started.elapsed().as_millis() as u64);
         let stats = built.stats();
+        let accel = Arc::new(CorpusSemanticAccelerator::build(&built.docs));
         *self.index.write() = Arc::new(built);
+        *self.semantic_accel.write() = accel;
+        self.capability.bump_weight_epoch();
         let mut p = self.progress.write();
         p.state = if stats.total_docs > 0 {
             "ready".to_string()
@@ -343,7 +356,10 @@ impl PseudoInferenceEngine {
                     let _ = save_cached_weights(dir, &index);
                 }
                 let stats = index.stats();
+                let accel = Arc::new(CorpusSemanticAccelerator::build(&index.docs));
                 *self.index.write() = Arc::new(index);
+                *self.semantic_accel.write() = accel;
+                self.capability.bump_weight_epoch();
                 let mut p = self.progress.write();
                 p.state = "ready".to_string();
                 p.shards_processed = stats.total_shards_loaded;
@@ -648,10 +664,20 @@ impl PseudoInferenceEngine {
         self.data_dir.as_ref()
     }
 
+    /// Returns a cheap `Arc` handle to the current `InvertedWeightIndex` (for tests & benchmarks).
+    pub fn index_snapshot(&self) -> Arc<InvertedWeightIndex> {
+        self.index.read().clone()
+    }
+
     /// Runs ACI Creative Discovery (`More like this`, `Less like this`, exclusions, vector steering).
     pub fn aci_discover(&self, req: &AciDiscoveryQuery) -> Result<AciDiscoveryResult, FabricError> {
         let index_arc = self.index.read().clone();
-        AciDiscoveryEngine::discover(&index_arc, req)
+        let accel_arc = self.semantic_accel.read().clone();
+        if accel_arc.doc_embeddings.len() == index_arc.docs.len() {
+            AciDiscoveryEngine::discover_accelerated(&index_arc, &accel_arc, req)
+        } else {
+            AciDiscoveryEngine::discover(&index_arc, req)
+        }
     }
 
     /// Runs Google Lens-style Image-to-Image visual/semantic similarity across indexed shards.
@@ -661,22 +687,33 @@ impl PseudoInferenceEngine {
         limit: usize,
     ) -> Result<SimilarImagesResult, FabricError> {
         let index_arc = self.index.read().clone();
-        AciDiscoveryEngine::find_similar_images(&index_arc, image_id, limit)
+        let accel_arc = self.semantic_accel.read().clone();
+        if accel_arc.doc_embeddings.len() == index_arc.docs.len() {
+            AciDiscoveryEngine::find_similar_images_accelerated(
+                &index_arc, &accel_arc, image_id, limit,
+            )
+        } else {
+            AciDiscoveryEngine::find_similar_images(&index_arc, image_id, limit)
+        }
     }
 
-    /// Extracts a provenance-separated `VisualUnderstandingRecord` for an indexed image.
+    /// Extracts a provenance-separated `VisualUnderstandingRecord` for an indexed image in O(1).
     pub fn aci_understand_image(
         &self,
         image_id: &str,
     ) -> Result<VisualUnderstandingRecord, FabricError> {
         let index_arc = self.index.read().clone();
-        let doc = index_arc
-            .docs
-            .iter()
-            .find(|d| d.image_id == image_id)
-            .ok_or_else(|| {
-                FabricError::NotFound(format!("image '{image_id}' not found in weight index"))
-            })?;
+        let accel_arc = self.semantic_accel.read().clone();
+        let doc = if accel_arc.doc_embeddings.len() == index_arc.docs.len() {
+            accel_arc
+                .doc_index(image_id)
+                .and_then(|idx| index_arc.docs.get(idx))
+        } else {
+            index_arc.docs.iter().find(|d| d.image_id == image_id)
+        }
+        .ok_or_else(|| {
+            FabricError::NotFound(format!("image '{image_id}' not found in weight index"))
+        })?;
         Ok(VisualUnderstandingExtractor::analyze_doc(doc))
     }
 
@@ -692,7 +729,12 @@ impl PseudoInferenceEngine {
         req: &ComposedRetrievalRequest,
     ) -> Result<ComposedRetrievalResult, FabricError> {
         let index_arc = self.index.read().clone();
-        ComposedRetrievalEngine::retrieve(&index_arc, req)
+        let accel_arc = self.semantic_accel.read().clone();
+        if accel_arc.doc_embeddings.len() == index_arc.docs.len() {
+            ComposedRetrievalEngine::retrieve_accelerated(&index_arc, &accel_arc, req)
+        } else {
+            ComposedRetrievalEngine::retrieve(&index_arc, req)
+        }
     }
 
     /// Runs the ZENITH 2.0 Ablation Benchmark comparing `single_vector_global` vs
@@ -1096,8 +1138,8 @@ impl PseudoInferenceEngine {
         ))
     }
 
-    /// Reads a locally persisted `gpt-image-2.6-sunburst` PNG artifact by safe filename.
-    pub fn read_generated_png(&self, filename: &str) -> Result<Vec<u8>, FabricError> {
+    /// Resolves and validates the local filesystem path for a persisted generated PNG artifact.
+    pub fn generated_image_path(&self, filename: &str) -> Result<PathBuf, FabricError> {
         let valid = !filename.is_empty()
             && filename.ends_with(".png")
             && filename
@@ -1111,7 +1153,12 @@ impl PseudoInferenceEngine {
         let dir = self.data_dir.as_deref().ok_or_else(|| {
             FabricError::NotFound("generated image storage unavailable in memory mode".to_string())
         })?;
-        let path = SunburstClient::generated_dir(dir).join(filename);
+        Ok(SunburstClient::generated_dir(dir).join(filename))
+    }
+
+    /// Reads a locally persisted `gpt-image-2.6-sunburst` PNG artifact by safe filename.
+    pub fn read_generated_png(&self, filename: &str) -> Result<Vec<u8>, FabricError> {
+        let path = self.generated_image_path(filename)?;
         std::fs::read(&path)
             .map_err(|_| FabricError::NotFound(format!("generated image '{filename}' not found")))
     }
@@ -1280,11 +1327,7 @@ impl PseudoInferenceEngine {
                 fnv1a_32(prompt.as_bytes()),
                 plan.prefix_hash
             );
-            let cached_advice = self
-                .luna_response_cache
-                .read()
-                .get(&luna_cache_key)
-                .cloned();
+            let cached_advice = self.luna_response_cache.get(&luna_cache_key, 1);
 
             if let Some(advice) = cached_advice {
                 llm_escalated = false;
@@ -1314,11 +1357,14 @@ impl PseudoInferenceEngine {
                 match self.luna_client.consult(&cfg, &consult_req).await {
                     Ok(luna_res) => {
                         {
-                            let mut cache = self.luna_response_cache.write();
-                            if cache.len() >= 128 {
-                                cache.clear();
-                            }
-                            cache.insert(luna_cache_key, luna_res.advice.clone());
+                            let est_bytes =
+                                luna_res.advice.assistant_reply.len().saturating_add(512);
+                            self.luna_response_cache.insert(
+                                luna_cache_key,
+                                luna_res.advice.clone(),
+                                est_bytes,
+                                1,
+                            );
                         }
                         llm_escalated = true;
                         llm_model = Some(luna_res.model);
