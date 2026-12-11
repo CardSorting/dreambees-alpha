@@ -64,7 +64,11 @@ export function App() {
               <Route path="/prompts" element={null} />
               <Route path="/settings" element={null} />
               <Route path="/settings/byok/image" element={null} />
+              <Route path="/settings/byok/image/:providerId" element={null} />
+              <Route path="/settings/byok/image/:providerId/*" element={null} />
               <Route path="/settings/byok/text" element={null} />
+              <Route path="/settings/byok/text/:providerId" element={null} />
+              <Route path="/settings/byok/text/:providerId/*" element={null} />
             </Route>
             <Route
               path="/store"

@@ -419,6 +419,53 @@ export interface ByokChannelVerifyRequest {
   model?: string;
 }
 
+export interface ByokModelExperienceReview {
+  review_id: string;
+  channel: ByokChannel;
+  provider_id: string;
+  model_id: string;
+  author: string;
+  rating: number;
+  headline: string;
+  experience_notes: string;
+  prompt_tip: string | null;
+  best_for_tags: string[];
+  created_at: string;
+}
+
+export interface ByokModelExperienceTagCount {
+  tag: string;
+  count: number;
+}
+
+export interface ByokModelExperienceSummary {
+  channel: ByokChannel;
+  provider_id: string;
+  model_id: string;
+  review_count: number;
+  average_rating: number;
+  rating_distribution: [number, number, number, number, number];
+  top_tags: ByokModelExperienceTagCount[];
+  reviews: ByokModelExperienceReview[];
+}
+
+export interface CreateByokModelExperienceRequest {
+  channel: ByokChannel;
+  provider_id: string;
+  model_id: string;
+  author?: string;
+  rating: number;
+  headline: string;
+  experience_notes: string;
+  prompt_tip?: string;
+  best_for_tags?: string[];
+}
+
+export type ByokStoreLocation =
+  | { view: "catalog"; channel: ByokChannel }
+  | { view: "provider"; channel: ByokChannel; providerId: string }
+  | { view: "model"; channel: ByokChannel; providerId: string; modelId: string };
+
 export interface WeightIndexStats {
   model_version: number;
   total_docs: number;
@@ -558,4 +605,55 @@ export function getByokChannelSchema(channel: ByokChannel): {
     verifyPath: `${apiBasePath}/verify`,
     pageRoute: `/settings/byok/${channel}`,
   };
+}
+
+/**
+ * Builds canonical App Store URLs for BYOK channels, individual provider storefronts,
+ * and specialized model experience pages (safely preserving `/` and `:` in model slugs).
+ */
+export function buildByokStorePath(
+  channel: ByokChannel,
+  providerId?: string,
+  modelId?: string,
+): string {
+  const base = `/settings/byok/${channel}`;
+  if (!providerId || !providerId.trim()) return base;
+  const safeProvider = encodeURIComponent(providerId.trim().toLowerCase());
+  if (!modelId || !modelId.trim()) return `${base}/${safeProvider}`;
+  const encodedModelSegments = modelId
+    .trim()
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  return `${base}/${safeProvider}/${encodedModelSegments}`;
+}
+
+/**
+ * Parses `/settings/byok/{image|text}[/{providerId}[/{modelId...}]]` into a typed store route.
+ */
+export function parseByokStorePath(pathname: string): ByokStoreLocation | null {
+  const match = pathname.match(/^\/settings\/byok\/(image|text)(?:\/(.*))?$/);
+  if (!match) return null;
+  const channel = match[1] as ByokChannel;
+  const rest = (match[2] ?? "").replace(/^\/+|\/+$/g, "");
+  if (!rest) {
+    return { view: "catalog", channel };
+  }
+  const segments = rest.split("/").filter(Boolean);
+  const providerId = decodeURIComponent(segments[0]).trim().toLowerCase();
+  if (segments.length === 1) {
+    return { view: "provider", channel, providerId };
+  }
+  const modelId = segments
+    .slice(1)
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg);
+      } catch {
+        return seg;
+      }
+    })
+    .join("/");
+  return { view: "model", channel, providerId, modelId };
 }

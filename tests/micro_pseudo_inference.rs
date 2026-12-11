@@ -2010,3 +2010,190 @@ async fn byok_round2_native_providers_and_router_circuit_breaker_endpoints() {
     stab_handle.abort();
     ds_handle.abort();
 }
+
+#[tokio::test]
+async fn byok_model_experience_reviews_validate_aggregate_persist_and_delete() {
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = build_store_service(Some(tmp.path())).expect("disk-backed store");
+    let app = build_router(store);
+
+    // 1. Invalid rating (6) and short notes must be rejected with 400
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/experiences")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channel": "image",
+                        "provider_id": "ideogram",
+                        "model_id": "ideogram-v3-quality",
+                        "rating": 6,
+                        "headline": "Too high",
+                        "experience_notes": "Rating outside 1..=5 should fail validation."
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Create two experience reviews for Ideogram v3 Quality (5★ and 4★ -> 4.5★ avg)
+    let r1_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/experiences")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channel": "image",
+                        "provider_id": "ideogram",
+                        "model_id": "ideogram-v3-quality",
+                        "author": "Maya",
+                        "rating": 5,
+                        "headline": "Sharp poster lettering every time",
+                        "experience_notes": "Quoted titles render cleanly on matte paper textures with almost zero spelling errors.",
+                        "prompt_tip": "Keep display titles under 6 words in double quotes",
+                        "best_for_tags": ["Typography", "Posters"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1_resp.status(), StatusCode::CREATED);
+    let r1 = resp_json(r1_resp).await;
+    let rev1_id = r1["review_id"].as_str().unwrap().to_string();
+    assert_eq!(r1["author"], "Maya");
+
+    let r2_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/experiences")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channel": "image",
+                        "provider_id": "ideogram",
+                        "model_id": "ideogram-v3-quality",
+                        "rating": 4,
+                        "headline": "Strong graphic layouts",
+                        "experience_notes": "Great Swiss-style grids; slightly slower than Turbo but worth it for finals.",
+                        "best_for_tags": ["Typography", "Packaging"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_resp.status(), StatusCode::CREATED);
+
+    // 3. Create one review on Text channel to verify channel filtering
+    let r3_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/experiences")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "channel": "text",
+                        "provider_id": "anthropic",
+                        "model_id": "claude-sonnet-5-5",
+                        "rating": 5,
+                        "headline": "Best art-direction taste",
+                        "experience_notes": "Respects locked layers and suggests concrete camera and lighting upgrades.",
+                        "best_for_tags": ["Art Direction"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3_resp.status(), StatusCode::CREATED);
+
+    // 4. Query filtered image experiences and verify aggregation math
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok/experiences?channel=image&provider_id=ideogram&model_id=ideogram-v3-quality")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let listed = resp_json(list_resp).await;
+    let models = listed["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["review_count"], 2);
+    assert!((models[0]["average_rating"].as_f64().unwrap() - 4.5).abs() < 1e-5);
+    assert_eq!(models[0]["rating_distribution"], json!([0, 0, 0, 1, 1]));
+    assert_eq!(models[0]["top_tags"][0]["tag"], "Typography");
+    assert_eq!(models[0]["top_tags"][0]["count"], 2);
+
+    // 5. Restart store from same data_dir and verify reviews persisted atomically on disk
+    drop(app);
+    let store2 = build_store_service(Some(tmp.path())).expect("reopened store");
+    let app2 = build_router(store2);
+
+    let after_restart = resp_json(
+        app2.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/micro/byok/experiences")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(after_restart["models"].as_array().unwrap().len(), 2);
+
+    // 6. Delete first review and verify 204 then 404 on repeat delete
+    let del_resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/micro/byok/experiences/{rev1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    let del_again = app2
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/micro/byok/experiences/{rev1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), StatusCode::NOT_FOUND);
+}

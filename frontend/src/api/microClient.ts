@@ -5,9 +5,12 @@ import {
   type ByokChannelConfigUpdate,
   type ByokChannelInfo,
   type ByokChannelVerifyRequest,
+  type ByokModelExperienceReview,
+  type ByokModelExperienceSummary,
   type ByokOverview,
   type ByokProviderHealth,
   type ByokVerificationState,
+  type CreateByokModelExperienceRequest,
   type HybridComposeRequest,
   type HybridComposeResponse,
   type HybridConfigUpdate,
@@ -158,5 +161,31 @@ export const microApi = {
     microFetch<{ providers: ByokProviderHealth[] }>("/api/micro/byok/router/reset", {
       method: "POST",
       body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
+    }),
+
+  listByokModelExperiences: (opts?: {
+    channel?: ByokChannel;
+    provider_id?: string;
+    model_id?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (opts?.channel) params.set("channel", opts.channel);
+    if (opts?.provider_id) params.set("provider_id", opts.provider_id);
+    if (opts?.model_id) params.set("model_id", opts.model_id);
+    const qs = params.toString();
+    return microFetch<{ models: ByokModelExperienceSummary[] }>(
+      qs ? `/api/micro/byok/experiences?${qs}` : "/api/micro/byok/experiences",
+    );
+  },
+
+  createByokModelExperience: (req: CreateByokModelExperienceRequest) =>
+    microFetch<ByokModelExperienceReview>("/api/micro/byok/experiences", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  deleteByokModelExperience: (reviewId: string) =>
+    microFetch<void>(`/api/micro/byok/experiences/${encodeURIComponent(reviewId)}`, {
+      method: "DELETE",
     }),
 };

@@ -1,12 +1,21 @@
 // [LAYER: UI]
-import type {
-  ByokAuthScheme,
-  ByokChannel,
-  ByokCircuitState,
-  ByokProviderCategory,
-  ByokProviderPreset,
-  ByokWireProtocol,
+import {
+  buildByokStorePath,
+  type ByokAuthScheme,
+  type ByokChannel,
+  type ByokCircuitState,
+  type ByokProviderCategory,
+  type ByokProviderPreset,
+  type ByokWireProtocol,
 } from "../types/micro.ts";
+import {
+  IMAGE_COLLECTIONS,
+  TEXT_COLLECTIONS,
+  resolveModelDossier,
+  type ByokCollectionId,
+  type ByokCollectionMeta,
+  type ByokModelDossier,
+} from "./modelExperiences.ts";
 import {
   AnthropicProviderModule,
   BflProviderModule,
@@ -28,11 +37,26 @@ import {
   StabilityProviderModule,
   TogetherProviderModule,
   XaiProviderModule,
+  type ByokModelGuide,
   type ByokProviderGroup,
   type ByokProviderGuide,
   type ByokProviderModule,
   type ByokProviderTier,
 } from "./providers/index.ts";
+
+export interface ByokCatalogModelEntry {
+  channel: ByokChannel;
+  preset: ByokProviderPreset;
+  guide: ByokProviderGuide;
+  model: ByokModelGuide;
+  dossier: ByokModelDossier;
+  /** Canonical App Store detail route for this specific model. */
+  path: string;
+  /** Canonical Provider Storefront route for the parent provider. */
+  providerPath: string;
+  /** True when `modelId` was not in the built-in curated list and was synthesized. */
+  isCustomModel: boolean;
+}
 
 const TIER_ORDER: ByokProviderTier[] = ["flagship", "router_fast", "local_custom"];
 
@@ -200,6 +224,106 @@ export class ByokProviderFactory {
       });
     }
     return groups;
+  }
+
+  curatedCollections(channel: ByokChannel): ByokCollectionMeta[] {
+    return channel === "image" ? IMAGE_COLLECTIONS : TEXT_COLLECTIONS;
+  }
+
+  /**
+   * Lists every curated model across all providers in a channel as App Store entries,
+   * supporting collection filtering and semantic search across provider, model, role, and craft cues.
+   */
+  listCatalogModels(
+    channel: ByokChannel,
+    presets?: ByokProviderPreset[],
+    query = "",
+    collection: ByokCollectionId = "all",
+  ): ByokCatalogModelEntry[] {
+    const sourcePresets = presets?.length ? presets : this.presetsForChannel(channel);
+    const needle = query.trim().toLowerCase();
+    const entries: ByokCatalogModelEntry[] = [];
+
+    for (const preset of sourcePresets) {
+      const guide = this.getGuide(preset.id, channel);
+      for (const model of guide.models) {
+        const dossier = resolveModelDossier(channel, preset.id, model, guide);
+        if (collection !== "all" && !dossier.collections.includes(collection)) {
+          continue;
+        }
+        if (needle) {
+          const haystack = [
+            preset.id,
+            preset.name,
+            guide.bestFor,
+            guide.billingHint,
+            model.id,
+            model.label,
+            model.role,
+            model.summary,
+            dossier.speed,
+            dossier.outputProfile,
+            ...dossier.shinesAt,
+            ...dossier.suggestedTags,
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!haystack.includes(needle)) continue;
+        }
+        entries.push({
+          channel,
+          preset,
+          guide,
+          model,
+          dossier,
+          path: buildByokStorePath(channel, preset.id, model.id),
+          providerPath: buildByokStorePath(channel, preset.id),
+          isCustomModel: false,
+        });
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * Resolves a single Model Experience Page entry for `(channel, providerId, modelId)`.
+   * Synthesizes a clean custom entry when a user navigates to a custom or fine-tuned model ID.
+   */
+  getModelEntry(
+    channel: ByokChannel,
+    providerId: string,
+    modelId: string,
+    presets?: ByokProviderPreset[],
+  ): ByokCatalogModelEntry | null {
+    const sourcePresets = presets?.length ? presets : this.presetsForChannel(channel);
+    const normProvider = providerId.trim().toLowerCase();
+    const preset = sourcePresets.find((p) => p.id === normProvider);
+    if (!preset) return null;
+
+    const guide = this.getGuide(preset.id, channel);
+    const cleanModelId = modelId.trim();
+    const exact = guide.models.find((m) => m.id.toLowerCase() === cleanModelId.toLowerCase());
+    const model: ByokModelGuide = exact ?? {
+      id: cleanModelId,
+      label: cleanModelId,
+      role: "Custom Model",
+      summary: `Custom ${preset.name} model slug routed through ${preset.base_url}.`,
+    };
+    const dossier = resolveModelDossier(channel, preset.id, model, guide);
+    return {
+      channel,
+      preset,
+      guide,
+      model,
+      dossier,
+      path: buildByokStorePath(channel, preset.id, model.id),
+      providerPath: buildByokStorePath(channel, preset.id),
+      isCustomModel: !exact,
+    };
+  }
+
+  featuredModels(channel: ByokChannel, presets?: ByokProviderPreset[]): ByokCatalogModelEntry[] {
+    return this.listCatalogModels(channel, presets, "", "featured");
   }
 
   formatWireProtocol(protocol: ByokWireProtocol): string {

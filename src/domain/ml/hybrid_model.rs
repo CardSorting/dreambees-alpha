@@ -852,6 +852,219 @@ impl ByokProviderHealth {
     }
 }
 
+/// User-authored hands-on experience overview & field note for a specific BYOK model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByokModelExperienceReview {
+    pub review_id: String,
+    pub channel: ByokChannel,
+    pub provider_id: String,
+    pub model_id: String,
+    pub author: String,
+    pub rating: u8,
+    pub headline: String,
+    pub experience_notes: String,
+    #[serde(default)]
+    pub prompt_tip: Option<String>,
+    #[serde(default)]
+    pub best_for_tags: Vec<String>,
+    pub created_at: String,
+}
+
+/// Tag frequency item aggregated across a model's experience reviews.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByokModelExperienceTagCount {
+    pub tag: String,
+    pub count: usize,
+}
+
+/// Aggregated experience overview and review feed for a specific `(channel, provider_id, model_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ByokModelExperienceSummary {
+    pub channel: ByokChannel,
+    pub provider_id: String,
+    pub model_id: String,
+    pub review_count: usize,
+    pub average_rating: f32,
+    pub rating_distribution: [usize; 5],
+    pub top_tags: Vec<ByokModelExperienceTagCount>,
+    pub reviews: Vec<ByokModelExperienceReview>,
+}
+
+/// Validated normalized fields for a new BYOK model experience review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedModelExperienceInput {
+    pub provider_id: String,
+    pub model_id: String,
+    pub author: String,
+    pub rating: u8,
+    pub headline: String,
+    pub experience_notes: String,
+    pub prompt_tip: Option<String>,
+    pub best_for_tags: Vec<String>,
+}
+
+/// Validates and sanitizes user input for a BYOK model experience review (0% I/O).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_byok_experience_fields(
+    provider_id: &str,
+    model_id: &str,
+    author: Option<&str>,
+    rating: u8,
+    headline: &str,
+    experience_notes: &str,
+    prompt_tip: Option<&str>,
+    best_for_tags: &[String],
+) -> Result<ValidatedModelExperienceInput, FabricError> {
+    let norm_provider = normalize_byok_provider_id(provider_id);
+    let valid_model = validate_byok_model_id(model_id, "model_id")?;
+    if !(1..=5).contains(&rating) {
+        return Err(FabricError::BadRequest(
+            "rating must be between 1 and 5 stars".to_string(),
+        ));
+    }
+    let clean_headline = headline.trim();
+    if clean_headline.len() < 3 || clean_headline.len() > 140 {
+        return Err(FabricError::BadRequest(
+            "headline must be between 3 and 140 characters".to_string(),
+        ));
+    }
+    let clean_notes = experience_notes.trim();
+    if clean_notes.len() < 8 || clean_notes.len() > 2000 {
+        return Err(FabricError::BadRequest(
+            "experience notes must be between 8 and 2000 characters".to_string(),
+        ));
+    }
+    let clean_author = author
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(48).collect::<String>())
+        .unwrap_or_else(|| "Studio Creator".to_string());
+
+    let clean_tip = prompt_tip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(400).collect::<String>());
+
+    let mut clean_tags: Vec<String> = Vec::new();
+    for raw in best_for_tags {
+        let t: String = raw.trim().chars().take(32).collect();
+        if t.len() >= 2 && !clean_tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            clean_tags.push(t);
+            if clean_tags.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    Ok(ValidatedModelExperienceInput {
+        provider_id: norm_provider,
+        model_id: valid_model,
+        author: clean_author,
+        rating,
+        headline: clean_headline.to_string(),
+        experience_notes: clean_notes.to_string(),
+        prompt_tip: clean_tip,
+        best_for_tags: clean_tags,
+    })
+}
+
+/// Aggregates experience reviews into per-model summaries ordered by review count & rating.
+pub fn aggregate_byok_model_experiences(
+    reviews: &[ByokModelExperienceReview],
+    channel_filter: Option<ByokChannel>,
+    provider_filter: Option<&str>,
+    model_filter: Option<&str>,
+) -> Vec<ByokModelExperienceSummary> {
+    use std::collections::BTreeMap;
+
+    let norm_provider = provider_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_byok_provider_id);
+    let norm_model = model_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut buckets: BTreeMap<(String, String, String), Vec<ByokModelExperienceReview>> =
+        BTreeMap::new();
+
+    for rev in reviews {
+        if let Some(ch) = channel_filter {
+            if rev.channel != ch {
+                continue;
+            }
+        }
+        if let Some(ref pid) = norm_provider {
+            if rev.provider_id != *pid {
+                continue;
+            }
+        }
+        if let Some(ref mid) = norm_model {
+            if rev.model_id.to_ascii_lowercase() != *mid {
+                continue;
+            }
+        }
+        let key = (
+            rev.channel.as_str().to_string(),
+            rev.provider_id.clone(),
+            rev.model_id.clone(),
+        );
+        buckets.entry(key).or_default().push(rev.clone());
+    }
+
+    let mut summaries = Vec::with_capacity(buckets.len());
+    for (_, mut list) in buckets {
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let first = &list[0];
+        let mut dist = [0usize; 5];
+        let mut rating_sum = 0u64;
+        let mut tag_map: BTreeMap<String, usize> = BTreeMap::new();
+
+        for item in &list {
+            let r = item.rating.clamp(1, 5);
+            dist[(r - 1) as usize] += 1;
+            rating_sum += u64::from(r);
+            for tag in &item.best_for_tags {
+                *tag_map.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut top_tags: Vec<ByokModelExperienceTagCount> = tag_map
+            .into_iter()
+            .map(|(tag, count)| ByokModelExperienceTagCount { tag, count })
+            .collect();
+        top_tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+        top_tags.truncate(8);
+
+        let review_count = list.len();
+        let average_rating = if review_count > 0 {
+            ((rating_sum as f64 / review_count as f64) * 10.0).round() as f32 / 10.0
+        } else {
+            0.0
+        };
+
+        summaries.push(ByokModelExperienceSummary {
+            channel: first.channel,
+            provider_id: first.provider_id.clone(),
+            model_id: first.model_id.clone(),
+            review_count,
+            average_rating,
+            rating_distribution: dist,
+            top_tags,
+            reviews: list,
+        });
+    }
+
+    summaries.sort_by(|a, b| {
+        b.review_count
+            .cmp(&a.review_count)
+            .then_with(|| b.average_rating.total_cmp(&a.average_rating))
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+    summaries
+}
+
 /// Resolved routing descriptor returned by `ByokProviderRouter`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ByokRouteDescriptor {

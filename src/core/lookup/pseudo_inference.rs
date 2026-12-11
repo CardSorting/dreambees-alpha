@@ -15,33 +15,36 @@ use crate::core::capability_adapter::epoch_cache::EpochBoundedLru;
 use crate::core::capability_adapter::AlphaCapabilityAdapter;
 use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
-    build_composition_plan, builtin_byok_presets, builtin_byok_presets_for_channel,
-    calculate_sunburst_cost, compute_composition_diff, estimate_sunburst_image_input_tokens,
-    estimate_sunburst_image_output_tokens, evaluate_luna_escalation, infer_provider_id_from_url,
-    infer_provider_id_from_url_for_channel, infer_spatial_target_zone,
-    merge_luna_advice_into_layers, normalize_byok_provider_id, parse_chat_directives,
-    region_aware_learned_maxsim, validate_byok_api_key, validate_byok_base_url,
-    validate_byok_model_id, verify_pixel_caption_alignment, AciComparativeEvalReport,
-    AciDiscoveryEngine, AciDiscoveryQuery, AciDiscoveryResult, AciRetrievalEvaluator,
-    ByokCapabilities, ByokChannel, ByokKeySource, ByokProviderHealth, ByokProviderPreset,
-    ByokRouteDescriptor, ByokVerificationState, ByokVerificationStatus, ComposedRetrievalEngine,
-    ComposedRetrievalRequest, ComposedRetrievalResult, CompositionLayerPatch,
-    CorpusSemanticAccelerator, CrossModalSpaceContract, FabricError, HybridExecutionMode,
-    IAlphaCapabilityAdapter, InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch,
-    LunaEscalationPolicy, MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder,
-    PixelVisualEvidence, RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame,
-    ScoreBreakdown, SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing,
-    SunburstQuality, VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord,
-    WeightIndexBuilder, WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate,
-    WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
+    aggregate_byok_model_experiences, build_composition_plan, builtin_byok_presets,
+    builtin_byok_presets_for_channel, calculate_sunburst_cost, compute_composition_diff,
+    estimate_sunburst_image_input_tokens, estimate_sunburst_image_output_tokens,
+    evaluate_luna_escalation, infer_provider_id_from_url, infer_provider_id_from_url_for_channel,
+    infer_spatial_target_zone, merge_luna_advice_into_layers, normalize_byok_provider_id,
+    parse_chat_directives, region_aware_learned_maxsim, validate_byok_api_key,
+    validate_byok_base_url, validate_byok_experience_fields, validate_byok_model_id,
+    verify_pixel_caption_alignment, AciComparativeEvalReport, AciDiscoveryEngine,
+    AciDiscoveryQuery, AciDiscoveryResult, AciRetrievalEvaluator, ByokCapabilities, ByokChannel,
+    ByokKeySource, ByokModelExperienceReview, ByokModelExperienceSummary, ByokProviderHealth,
+    ByokProviderPreset, ByokRouteDescriptor, ByokVerificationState, ByokVerificationStatus,
+    ComposedRetrievalEngine, ComposedRetrievalRequest, ComposedRetrievalResult,
+    CompositionLayerPatch, CorpusSemanticAccelerator, CrossModalSpaceContract, FabricError,
+    HybridExecutionMode, IAlphaCapabilityAdapter, InvertedWeightIndex, LearnedRegionEmbedding,
+    LearnedRegionMatch, LunaEscalationPolicy, MoodCollectionItem, PixelCaptionAlignment,
+    PixelVisualEncoder, PixelVisualEvidence, RelevanceFeedbackEntry, RelevanceFeedbackKind,
+    RgbImageFrame, ScoreBreakdown, SimilarImagesResult, SpatialTargetZone, StyleCollectionItem,
+    SunburstPricing, SunburstQuality, VisionBackbone, VisualUnderstandingExtractor,
+    VisualUnderstandingRecord, WeightIndexBuilder, WeightIndexStats, WeightModelConfig,
+    WeightedInferenceCandidate, WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport,
+    Zenith4AuditReport,
 };
 use crate::infrastructure::{
-    build_weights_from_r2_shards, load_byok_vault, load_cached_weights, save_byok_vault,
-    save_cached_weights, weight_cache_path, ByokProviderRouter, CrossModalBackboneStatus,
-    LunaClient, LunaConsultRequest, MicroInferenceTurn, MicroRuntimeBridge, MicroSession,
-    MicroSessionSummary, PersistedByokChannel, PersistedByokConfig, PretrainedImageEncoding,
-    PretrainedVisionClient, RegisteredProviderSummary, SunburstClient, SunburstClientConfig,
-    SunburstGenerateRequest, VisionBackboneStatus,
+    build_weights_from_r2_shards, load_byok_model_reviews, load_byok_vault, load_cached_weights,
+    save_byok_model_reviews, save_byok_vault, save_cached_weights, weight_cache_path,
+    ByokProviderRouter, CrossModalBackboneStatus, LunaClient, LunaConsultRequest,
+    MicroInferenceTurn, MicroRuntimeBridge, MicroSession, MicroSessionSummary,
+    PersistedByokChannel, PersistedByokConfig, PretrainedImageEncoding, PretrainedVisionClient,
+    RegisteredProviderSummary, SunburstClient, SunburstClientConfig, SunburstGenerateRequest,
+    VisionBackboneStatus, MAX_BYOK_MODEL_REVIEWS,
 };
 use crate::plumbing::crypto::mask_api_key_hint;
 use crate::plumbing::sync::SharedState;
@@ -242,6 +245,22 @@ pub struct ByokChannelVerifyRequest {
     pub model: Option<String>,
 }
 
+/// Request payload to submit a user-authored experience overview for a BYOK model
+/// (`POST /api/micro/byok/experiences`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateByokModelExperienceRequest {
+    pub channel: ByokChannel,
+    pub provider_id: String,
+    pub model_id: String,
+    pub author: Option<String>,
+    pub rating: u8,
+    pub headline: String,
+    pub experience_notes: String,
+    pub prompt_tip: Option<String>,
+    #[serde(default)]
+    pub best_for_tags: Vec<String>,
+}
+
 /// Indexed image entry stored in the operational SigLIP 2 shared image-text space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedCrossModalAsset {
@@ -302,6 +321,7 @@ pub struct PseudoInferenceEngine {
     hybrid_telemetry: SharedState<HybridTelemetry>,
     luna_response_cache: Arc<EpochBoundedLru<crate::domain::LunaCreativeAdvice>>,
     feedback_log: SharedState<Vec<RelevanceFeedbackEntry>>,
+    model_experiences: SharedState<Vec<ByokModelExperienceReview>>,
     cross_modal_index: SharedState<Vec<IndexedCrossModalAsset>>,
 }
 
@@ -365,6 +385,11 @@ impl PseudoInferenceEngine {
             }
         }
 
+        let initial_reviews = data_dir
+            .as_deref()
+            .map(load_byok_model_reviews)
+            .unwrap_or_default();
+
         let engine = Self {
             index: SharedState::new(Arc::new(InvertedWeightIndex::default())),
             semantic_accel: SharedState::new(Arc::new(CorpusSemanticAccelerator::default())),
@@ -387,6 +412,7 @@ impl PseudoInferenceEngine {
             hybrid_telemetry: SharedState::new(HybridTelemetry::default()),
             luna_response_cache: Arc::new(EpochBoundedLru::new(128, 2 * 1024 * 1024)),
             feedback_log: SharedState::new(Vec::new()),
+            model_experiences: SharedState::new(initial_reviews),
             cross_modal_index: SharedState::new(Vec::new()),
         };
 
@@ -1354,6 +1380,89 @@ impl PseudoInferenceEngine {
     pub fn reset_byok_router_circuit(&self, provider_id: Option<&str>) -> Vec<ByokProviderHealth> {
         self.provider_router.reset_circuit(provider_id);
         self.provider_router.all_health_snapshots()
+    }
+
+    /// Lists aggregated user-authored experience overviews for BYOK models, optionally
+    /// filtered by channel, provider_id, and/or model_id.
+    pub fn list_byok_model_experiences(
+        &self,
+        channel: Option<ByokChannel>,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) -> Vec<ByokModelExperienceSummary> {
+        let guard = self.model_experiences.read();
+        aggregate_byok_model_experiences(&guard, channel, provider_id, model_id)
+    }
+
+    /// Validates, records, and atomically persists a user-authored experience overview for a BYOK model.
+    pub fn record_byok_model_experience(
+        &self,
+        req: CreateByokModelExperienceRequest,
+    ) -> Result<ByokModelExperienceReview, FabricError> {
+        let validated = validate_byok_experience_fields(
+            &req.provider_id,
+            &req.model_id,
+            req.author.as_deref(),
+            req.rating,
+            &req.headline,
+            &req.experience_notes,
+            req.prompt_tip.as_deref(),
+            &req.best_for_tags,
+        )?;
+
+        let review = ByokModelExperienceReview {
+            review_id: format!("exp_{}", uuid::Uuid::new_v4().simple()),
+            channel: req.channel,
+            provider_id: validated.provider_id,
+            model_id: validated.model_id,
+            author: validated.author,
+            rating: validated.rating,
+            headline: validated.headline,
+            experience_notes: validated.experience_notes,
+            prompt_tip: validated.prompt_tip,
+            best_for_tags: validated.best_for_tags,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let snapshot = {
+            let mut guard = self.model_experiences.write();
+            guard.insert(0, review.clone());
+            if guard.len() > MAX_BYOK_MODEL_REVIEWS {
+                guard.truncate(MAX_BYOK_MODEL_REVIEWS);
+            }
+            guard.clone()
+        };
+
+        if let Some(ref dir) = self.data_dir {
+            save_byok_model_reviews(dir, &snapshot)?;
+        }
+
+        Ok(review)
+    }
+
+    /// Deletes a recorded BYOK model experience review by ID and persists the updated ledger.
+    pub fn delete_byok_model_experience(&self, review_id: &str) -> Result<bool, FabricError> {
+        let trimmed = review_id.trim();
+        if trimmed.is_empty() {
+            return Err(FabricError::BadRequest(
+                "review_id must not be empty".to_string(),
+            ));
+        }
+
+        let (removed, snapshot) = {
+            let mut guard = self.model_experiences.write();
+            let before = guard.len();
+            guard.retain(|r| r.review_id != trimmed);
+            let removed = guard.len() < before;
+            (removed, guard.clone())
+        };
+
+        if removed {
+            if let Some(ref dir) = self.data_dir {
+                save_byok_model_reviews(dir, &snapshot)?;
+            }
+        }
+        Ok(removed)
     }
 
     /// Returns scoped BYOK status, presets, verification, and telemetry for a single channel

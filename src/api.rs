@@ -195,6 +195,14 @@ pub fn build_router(store: StoreService) -> Router {
             "/api/micro/byok/router/reset",
             post(micro_byok_router_reset_handler),
         )
+        .route(
+            "/api/micro/byok/experiences",
+            get(micro_byok_list_experiences_handler).post(micro_byok_record_experience_handler),
+        )
+        .route(
+            "/api/micro/byok/experiences/:review_id",
+            delete(micro_byok_delete_experience_handler),
+        )
         .route("/api/micro/byok/image", get(micro_byok_image_info_handler))
         .route(
             "/api/micro/byok/image/config",
@@ -1454,6 +1462,13 @@ struct ByokRouterResetReq {
     provider_id: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct ByokExperiencesQuery {
+    channel: Option<ByokChannel>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+}
+
 async fn micro_byok_overview_handler(State(state): State<AppState>) -> Response {
     Json(state.store.micro_engine().byok_overview()).into_response()
 }
@@ -1481,6 +1496,45 @@ async fn micro_byok_router_reset_handler(
         .micro_engine()
         .reset_byok_router_circuit(req.provider_id.as_deref());
     Json(json!({ "providers": health })).into_response()
+}
+
+async fn micro_byok_list_experiences_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ByokExperiencesQuery>,
+) -> Response {
+    let models = state.store.micro_engine().list_byok_model_experiences(
+        q.channel,
+        q.provider_id.as_deref(),
+        q.model_id.as_deref(),
+    );
+    Json(json!({ "models": models })).into_response()
+}
+
+async fn micro_byok_record_experience_handler(
+    State(state): State<AppState>,
+    Json(req): Json<crate::core::CreateByokModelExperienceRequest>,
+) -> Response {
+    match state.store.micro_engine().record_byok_model_experience(req) {
+        Ok(review) => (StatusCode::CREATED, Json(review)).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_byok_delete_experience_handler(
+    State(state): State<AppState>,
+    Path(review_id): Path<String>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .delete_byok_model_experience(&review_id)
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => map_error(FabricError::NotFound(format!(
+            "experience review '{review_id}' not found"
+        ))),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn micro_byok_image_info_handler(State(state): State<AppState>) -> Response {

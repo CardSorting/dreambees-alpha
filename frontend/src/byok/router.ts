@@ -6,10 +6,13 @@ import {
   type ByokChannelConfigUpdate,
   type ByokChannelInfo,
   type ByokChannelVerifyRequest,
+  type ByokModelExperienceReview,
+  type ByokModelExperienceSummary,
   type ByokOverview,
   type ByokProviderHealth,
   type ByokProviderPreset,
   type ByokVerificationState,
+  type CreateByokModelExperienceRequest,
   type RegisteredProviderSummary,
 } from "../types/micro.ts";
 import { byokProviderFactory, type ByokProviderFactory } from "./factory.ts";
@@ -64,6 +67,22 @@ export class ByokChannelRouter {
 
   resetRouterCircuit(providerId?: string): Promise<{ providers: ByokProviderHealth[] }> {
     return microApi.resetByokRouterCircuit(providerId);
+  }
+
+  listModelExperiences(opts?: {
+    channel?: ByokChannel;
+    provider_id?: string;
+    model_id?: string;
+  }): Promise<{ models: ByokModelExperienceSummary[] }> {
+    return microApi.listByokModelExperiences(opts);
+  }
+
+  createModelExperience(req: CreateByokModelExperienceRequest): Promise<ByokModelExperienceReview> {
+    return microApi.createByokModelExperience(req);
+  }
+
+  deleteModelExperience(reviewId: string): Promise<void> {
+    return microApi.deleteByokModelExperience(reviewId);
   }
 }
 

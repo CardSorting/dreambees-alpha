@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ByokProviderFactory } from "../src/byok/factory.ts";
 import {
+  buildByokStorePath,
   computeFeatureBars,
   formatByokKeySource,
   formatByokStatusSummary,
@@ -10,6 +11,7 @@ import {
   formatConceptLabel,
   formatShardId,
   getByokChannelSchema,
+  parseByokStorePath,
   validateByokKeyDraft,
 } from "../src/types/micro.ts";
 
@@ -212,4 +214,79 @@ test("Every provider module internalizes visual identity, pedagogy steps, and mo
   const privateText = factory.groupPresetsByTier(textPresets, "text", "private");
   assert.equal(privateText.length, 1);
   assert.equal(privateText[0].presets[0].id, "ollama");
+});
+
+test("BYOK App Store URL builder/parser handles providers, slashed slugs, and colon tags", () => {
+  assert.equal(buildByokStorePath("image"), "/settings/byok/image");
+  assert.equal(buildByokStorePath("image", "ideogram"), "/settings/byok/image/ideogram");
+  assert.equal(
+    buildByokStorePath("image", "replicate", "black-forest-labs/flux-2-pro"),
+    "/settings/byok/image/replicate/black-forest-labs/flux-2-pro",
+  );
+  assert.equal(
+    buildByokStorePath("text", "ollama", "qwen3.8:27b-q4_K_M"),
+    "/settings/byok/text/ollama/qwen3.8%3A27b-q4_K_M",
+  );
+
+  assert.deepEqual(parseByokStorePath("/settings/byok/image"), {
+    view: "catalog",
+    channel: "image",
+  });
+  assert.deepEqual(parseByokStorePath("/settings/byok/text/anthropic"), {
+    view: "provider",
+    channel: "text",
+    providerId: "anthropic",
+  });
+  assert.deepEqual(
+    parseByokStorePath("/settings/byok/image/replicate/black-forest-labs/flux-2-pro"),
+    {
+      view: "model",
+      channel: "image",
+      providerId: "replicate",
+      modelId: "black-forest-labs/flux-2-pro",
+    },
+  );
+  assert.deepEqual(parseByokStorePath("/settings/byok/text/ollama/qwen3.8%3A27b-q4_K_M"), {
+    view: "model",
+    channel: "text",
+    providerId: "ollama",
+    modelId: "qwen3.8:27b-q4_K_M",
+  });
+  assert.equal(parseByokStorePath("/settings"), null);
+});
+
+test("ByokProviderFactory curates App Store models, collections, dossiers, and custom model synthesis", () => {
+  const factory = new ByokProviderFactory();
+
+  const allImageModels = factory.listCatalogModels("image");
+  const allTextModels = factory.listCatalogModels("text");
+  assert.ok(allImageModels.length >= 25, "expected rich curated image model catalog");
+  assert.ok(allTextModels.length >= 30, "expected rich curated text model catalog");
+
+  const featuredImage = factory.featuredModels("image");
+  assert.ok(featuredImage.some((m) => m.model.id === "gpt-image-2.6-sunburst"));
+  assert.ok(featuredImage.some((m) => m.model.id === "ideogram-v3-quality"));
+
+  const typoModels = factory.listCatalogModels("image", undefined, "", "typography");
+  assert.ok(typoModels.some((m) => m.preset.id === "ideogram"));
+
+  const sunburst = factory.getModelEntry("image", "openai", "gpt-image-2.6-sunburst");
+  assert.ok(sunburst);
+  assert.equal(sunburst.isCustomModel, false);
+  assert.equal(sunburst.dossier.shinesAt.length, 3);
+  assert.equal(sunburst.dossier.promptTips.length, 3);
+  assert.equal(sunburst.dossier.samplePrompts.length, 2);
+
+  // Per-model cost/speed classification must not leak sibling keywords from provider bestFor
+  const stableCore = factory.getModelEntry("image", "stability", "stable-image-core");
+  assert.ok(stableCore);
+  assert.equal(stableCore.dossier.costTier, "$");
+  assert.equal(stableCore.dossier.speed, "Fast");
+
+  // Custom/fine-tuned slugs synthesize a clean Model Detail page without 404ing
+  const customFt = factory.getModelEntry("text", "openai", "ft:gpt-6-luna:studio-v1");
+  assert.ok(customFt);
+  assert.equal(customFt.isCustomModel, true);
+  assert.equal(customFt.model.id, "ft:gpt-6-luna:studio-v1");
+  assert.equal(customFt.dossier.promptTips.length, 3);
 });

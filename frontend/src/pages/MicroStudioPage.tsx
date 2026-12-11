@@ -42,6 +42,7 @@ import { NovaImageDialog, type LibraryImageEntry } from "../components/NovaImage
 import {
   formatByokKeySource,
   formatByokStatusSummary,
+  parseByokStorePath,
   type ByokOverview,
   type CompositionLayerPatch,
   type CompositionLayers,
@@ -319,6 +320,9 @@ export function MicroStudioPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const page = pageFromPathname(location.pathname);
   const settingsSection = settingsSectionFromPathname(location.pathname);
+  const byokStoreRoute = parseByokStorePath(location.pathname);
+  const isByokDetailSubpage =
+    byokStoreRoute?.view === "provider" || byokStoreRoute?.view === "model";
 
   const setPage = useCallback(
     (next: NovaPage) => {
@@ -565,10 +569,25 @@ export function MicroStudioPage() {
   useEffect(() => {
     const meta =
       page === "settings" ? SETTINGS_SECTION_META[settingsSection] : PAGE_METADATA[page];
-    const resolvedTitle =
+    let resolvedTitle =
       page === "chat" && activeSession?.title
         ? `${activeSession.title} — Chat — Dreambees Nova Studio`
         : meta.title;
+    if (page === "settings" && byokStoreRoute?.view === "model") {
+      const entry = byokChannelRouter.factory.getModelEntry(
+        byokStoreRoute.channel,
+        byokStoreRoute.providerId,
+        byokStoreRoute.modelId,
+      );
+      if (entry) {
+        resolvedTitle = `${entry.model.label} (${entry.preset.name}) — Dreambees Nova Studio`;
+      }
+    } else if (page === "settings" && byokStoreRoute?.view === "provider") {
+      const mod = byokChannelRouter.factory.get(byokStoreRoute.providerId);
+      resolvedTitle = `${mod.displayName} — ${
+        byokStoreRoute.channel === "image" ? "Image Models Store" : "AI Text Models Store"
+      } — Dreambees Nova Studio`;
+    }
     document.title = resolvedTitle;
 
     const descEl = document.querySelector('meta[name="description"]');
@@ -2625,31 +2644,34 @@ export function MicroStudioPage() {
             </section>
           )}
 
-          {/* ==================== SETTINGS VIEW (/settings, /settings/byok/image, /settings/byok/text) ==================== */}
+          {/* ==================== SETTINGS VIEW (/settings, /settings/byok/{image|text}[/:providerId[/*]]) ==================== */}
           {page === "settings" && (
             <section
-              aria-labelledby="settings-title"
-              className={`${settingsSection === "overview" ? "max-w-[920px]" : "max-w-[1060px]"} pb-12`}
+              aria-labelledby={isByokDetailSubpage ? undefined : "settings-title"}
+              aria-label={isByokDetailSubpage ? "BYOK Model Store" : undefined}
+              className={`${settingsSection === "overview" ? "max-w-[920px]" : "max-w-[1080px]"} pb-12`}
             >
-              <div className="mb-5">
-                <h1
-                  id="settings-title"
-                  className="text-[30px] font-semibold leading-[1.2] tracking-[-0.03em] text-[#f3f0ec]"
-                >
-                  {settingsSection === "image"
-                    ? "Image Models BYOK"
-                    : settingsSection === "text"
-                      ? "AI Text Models BYOK"
-                      : "Settings"}
-                </h1>
-                <p className="mt-1.5 max-w-[65ch] text-[13.5px] leading-[1.55] text-[#b5b2af]">
-                  {settingsSection === "image"
-                    ? "Manage your dedicated BYOK image generation endpoint, provider links, and model key."
-                    : settingsSection === "text"
-                      ? "Manage your dedicated BYOK text generation & reasoning endpoint, provider links, and model key."
-                      : "Configure independent BYOK keys for image models and AI text models, and manage your local Dreambees Nova workspace."}
-                </p>
-              </div>
+              {!isByokDetailSubpage && (
+                <div className="mb-5">
+                  <h1
+                    id="settings-title"
+                    className="text-[30px] font-semibold leading-[1.2] tracking-[-0.03em] text-[#f3f0ec]"
+                  >
+                    {settingsSection === "image"
+                      ? "Image Models Store"
+                      : settingsSection === "text"
+                        ? "AI Text Models Store"
+                        : "Settings"}
+                  </h1>
+                  <p className="mt-1.5 max-w-[66ch] text-[13.5px] leading-[1.55] text-[#b5b2af]">
+                    {settingsSection === "image"
+                      ? "Explore curated image models and provider labs, read prompting playbooks and studio experience notes, and connect your own key."
+                      : settingsSection === "text"
+                        ? "Explore curated AI text and reasoning models for Luna art direction, read studio experience notes, and connect your own key."
+                        : "Configure independent BYOK keys for image models and AI text models, and manage your local Dreambees Nova workspace."}
+                  </p>
+                </div>
+              )}
 
               {/* Dedicated Settings Route Navigation */}
               <nav

@@ -2,6 +2,7 @@
 //! Infrastructure adapters: R2 coherence primitives, HEAV3NS-PRESS bridge,
 //! and embedded HEAV3NS-MICRO zero-LLM runtime bridge.
 
+pub mod byok_reviews;
 pub mod byok_vault;
 pub mod luna_client;
 pub mod micro_bridge;
@@ -11,6 +12,7 @@ pub mod r2_coherence;
 pub mod sunburst_client;
 pub mod vision_backbone;
 
+pub use byok_reviews::{load_byok_model_reviews, save_byok_model_reviews, MAX_BYOK_MODEL_REVIEWS};
 pub use byok_vault::{
     delete_byok_vault, load_byok_vault, save_byok_vault, PersistedByokChannel, PersistedByokConfig,
 };
