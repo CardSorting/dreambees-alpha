@@ -1,4 +1,6 @@
 // [LAYER: UI]
+import { emitCacheInvalidation } from "../lib/cache-bus.ts";
+import { fetchSwr, invalidateSwrPrefix } from "../lib/swr-cache.ts";
 import {
   getByokChannelSchema,
   type ByokChannel,
@@ -24,105 +26,217 @@ import {
   type RegisteredProviderSummary,
   type StyleCollectionItem,
   type WeightEngineStatus,
-} from "../types/micro";
+} from "../types/micro.ts";
 
-async function microFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (!headers.has("Content-Type") && init.body) {
+const DEFAULT_MICRO_TIMEOUT_MS = 25_000;
+const INFER_TIMEOUT_MS = 90_000;
+const MICRO_META_FRESH_MS = 120_000;
+const MICRO_STALE_MS = 10 * 60 * 1000;
+
+interface MicroFetchOpts extends RequestInit {
+  timeoutMs?: number;
+}
+
+async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Promise<T> {
+  const { timeoutMs = DEFAULT_MICRO_TIMEOUT_MS, signal: externalSignal, ...rest } = init;
+  const headers = new Headers(rest.headers);
+  if (!headers.has("Content-Type") && rest.body) {
     headers.set("Content-Type", "application/json");
   }
-  const res = await fetch(path, { ...init, headers });
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const text = await res.text();
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { message: text };
+  const controller = new AbortController();
+  const timer =
+    timeoutMs > 0
+      ? globalThis.setTimeout(
+          () => controller.abort(new DOMException("Timeout", "TimeoutError")),
+          timeoutMs,
+        )
+      : undefined;
+  const onExternalAbort = () =>
+    controller.abort(externalSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
   }
-  if (!res.ok) {
-    const msg =
-      (data as { message?: string; error?: string } | null)?.message ||
-      `Request failed (${res.status})`;
-    throw new Error(msg);
+  try {
+    const res = await fetch(path, { ...rest, headers, signal: controller.signal });
+    if (res.status === 204) {
+      return undefined as T;
+    }
+    const text = await res.text();
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { message: text };
+      }
+    }
+    if (!res.ok) {
+      const msg =
+        (data as { message?: string; error?: string } | null)?.message ||
+        `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data as T;
+  } finally {
+    if (timer !== undefined) globalThis.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
-  return data as T;
+}
+
+function isBrowser(): boolean {
+  return typeof window !== "undefined";
+}
+
+function invalidateMicroSessions(): void {
+  invalidateSwrPrefix("micro:sessions");
+  emitCacheInvalidation("micro", "sessions");
+}
+
+function invalidateMicroByok(): void {
+  invalidateSwrPrefix("micro:byok");
+  invalidateSwrPrefix("micro:hybrid");
+  emitCacheInvalidation("micro", "byok");
 }
 
 export const microApi = {
   infer: (req: PseudoInferenceRequest, signal?: AbortSignal) =>
     microFetch<PseudoInferenceResponse>("/api/micro/infer", {
       method: "POST",
+      timeoutMs: INFER_TIMEOUT_MS,
       body: JSON.stringify(req),
       signal,
     }),
 
-  listSessions: () =>
-    microFetch<{ sessions: MicroSessionSummary[] }>("/api/micro/sessions"),
+  listSessions: (forceRefresh = false) => {
+    const run = () => microFetch<{ sessions: MicroSessionSummary[] }>("/api/micro/sessions");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:sessions:list", run, {
+      freshTtlMs: 30_000,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  createSession: (title?: string) =>
-    microFetch<MicroSession>("/api/micro/sessions", {
+  createSession: async (title?: string) => {
+    const session = await microFetch<MicroSession>("/api/micro/sessions", {
       method: "POST",
       body: JSON.stringify({ title }),
-    }),
+    });
+    invalidateMicroSessions();
+    return session;
+  },
 
   getSession: (sessionId: string) =>
     microFetch<MicroSession>(`/api/micro/sessions/${encodeURIComponent(sessionId)}`),
 
-  deleteSession: (sessionId: string) =>
-    microFetch<void>(`/api/micro/sessions/${encodeURIComponent(sessionId)}`, {
+  deleteSession: async (sessionId: string) => {
+    await microFetch<void>(`/api/micro/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
-    }),
+    });
+    invalidateMicroSessions();
+  },
 
-  renameSession: (sessionId: string, title: string) =>
-    microFetch<MicroSession>(`/api/micro/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "PATCH",
-      body: JSON.stringify({ title }),
-    }),
+  renameSession: async (sessionId: string, title: string) => {
+    const session = await microFetch<MicroSession>(
+      `/api/micro/sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ title }),
+      },
+    );
+    invalidateMicroSessions();
+    return session;
+  },
 
-  revertSession: (sessionId: string, turnId: string) =>
-    microFetch<MicroSession>(
+  revertSession: async (sessionId: string, turnId: string) => {
+    const session = await microFetch<MicroSession>(
       `/api/micro/sessions/${encodeURIComponent(sessionId)}/revert`,
       {
         method: "POST",
         body: JSON.stringify({ turn_id: turnId }),
       },
-    ),
+    );
+    invalidateMicroSessions();
+    return session;
+  },
 
-  weightsStatus: () =>
-    microFetch<WeightEngineStatus>("/api/micro/weights/status"),
+  weightsStatus: (forceRefresh = false) => {
+    const run = () => microFetch<WeightEngineStatus>("/api/micro/weights/status");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:weights:status", run, {
+      freshTtlMs: 60_000,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  listStyles: () =>
-    microFetch<{ styles: StyleCollectionItem[] }>("/api/micro/styles"),
+  listStyles: (forceRefresh = false) => {
+    const run = () => microFetch<{ styles: StyleCollectionItem[] }>("/api/micro/styles");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:styles", run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  listMoods: () =>
-    microFetch<{ moods: MoodCollectionItem[] }>("/api/micro/moods"),
+  listMoods: (forceRefresh = false) => {
+    const run = () => microFetch<{ moods: MoodCollectionItem[] }>("/api/micro/moods");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:moods", run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  rebuildWeights: (opts?: { max_shards?: number; sync?: boolean }) =>
-    microFetch<WeightEngineStatus>("/api/micro/weights/rebuild", {
+  rebuildWeights: async (opts?: { max_shards?: number; sync?: boolean }) => {
+    const res = await microFetch<WeightEngineStatus>("/api/micro/weights/rebuild", {
       method: "POST",
+      timeoutMs: INFER_TIMEOUT_MS,
       body: JSON.stringify(opts ?? {}),
-    }),
+    });
+    invalidateSwrPrefix("micro:weights:");
+    return res;
+  },
 
   hybridCompose: (req: HybridComposeRequest, signal?: AbortSignal) =>
     microFetch<HybridComposeResponse>("/api/micro/hybrid/compose", {
       method: "POST",
+      timeoutMs: INFER_TIMEOUT_MS,
       body: JSON.stringify(req),
       signal,
     }),
 
-  hybridModelInfo: () =>
-    microFetch<HybridModelInfo>("/api/micro/hybrid/model"),
+  hybridModelInfo: (forceRefresh = false) => {
+    const run = () => microFetch<HybridModelInfo>("/api/micro/hybrid/model");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:hybrid:model", run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  updateHybridConfig: (update: HybridConfigUpdate) =>
-    microFetch<HybridModelInfo>("/api/micro/hybrid/config", {
+  updateHybridConfig: async (update: HybridConfigUpdate) => {
+    const res = await microFetch<HybridModelInfo>("/api/micro/hybrid/config", {
       method: "POST",
       body: JSON.stringify(update),
-    }),
+    });
+    invalidateMicroByok();
+    return res;
+  },
 
   verifyHybridConnection: (req: HybridVerifyRequest = {}) =>
     microFetch<ByokVerificationState>("/api/micro/hybrid/verify", {
@@ -130,23 +244,50 @@ export const microApi = {
       body: JSON.stringify(req),
     }),
 
-  byokOverview: () => microFetch<ByokOverview>("/api/micro/byok"),
+  byokOverview: (forceRefresh = false) => {
+    const run = () => microFetch<ByokOverview>("/api/micro/byok");
+    if (!isBrowser()) return run();
+    return fetchSwr("micro:byok:overview", run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  byokProviders: (channel?: ByokChannel) =>
-    microFetch<{ providers: RegisteredProviderSummary[] }>(
-      channel
-        ? `/api/micro/byok/providers?channel=${encodeURIComponent(channel)}`
-        : "/api/micro/byok/providers",
-    ),
+  byokProviders: (channel?: ByokChannel, forceRefresh = false) => {
+    const path = channel
+      ? `/api/micro/byok/providers?channel=${encodeURIComponent(channel)}`
+      : "/api/micro/byok/providers";
+    const run = () => microFetch<{ providers: RegisteredProviderSummary[] }>(path);
+    if (!isBrowser()) return run();
+    return fetchSwr(`micro:byok:providers:${channel ?? "all"}`, run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  byokChannelInfo: (channel: ByokChannel) =>
-    microFetch<ByokChannelInfo>(getByokChannelSchema(channel).apiBasePath),
+  byokChannelInfo: (channel: ByokChannel, forceRefresh = false) => {
+    const run = () => microFetch<ByokChannelInfo>(getByokChannelSchema(channel).apiBasePath);
+    if (!isBrowser()) return run();
+    return fetchSwr(`micro:byok:channel:${channel}`, run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
+  },
 
-  updateByokChannelConfig: (channel: ByokChannel, update: ByokChannelConfigUpdate) =>
-    microFetch<ByokChannelInfo>(getByokChannelSchema(channel).configPath, {
+  updateByokChannelConfig: async (channel: ByokChannel, update: ByokChannelConfigUpdate) => {
+    const res = await microFetch<ByokChannelInfo>(getByokChannelSchema(channel).configPath, {
       method: "POST",
       body: JSON.stringify(update),
-    }),
+    });
+    invalidateMicroByok();
+    return res;
+  },
 
   verifyByokChannelConnection: (channel: ByokChannel, req: ByokChannelVerifyRequest = {}) =>
     microFetch<ByokVerificationState>(getByokChannelSchema(channel).verifyPath, {
@@ -157,35 +298,57 @@ export const microApi = {
   byokRouterHealth: () =>
     microFetch<{ providers: ByokProviderHealth[] }>("/api/micro/byok/router/health"),
 
-  resetByokRouterCircuit: (providerId?: string) =>
-    microFetch<{ providers: ByokProviderHealth[] }>("/api/micro/byok/router/reset", {
-      method: "POST",
-      body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
-    }),
+  resetByokRouterCircuit: async (providerId?: string) => {
+    const res = await microFetch<{ providers: ByokProviderHealth[] }>(
+      "/api/micro/byok/router/reset",
+      {
+        method: "POST",
+        body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
+      },
+    );
+    invalidateMicroByok();
+    return res;
+  },
 
-  listByokModelExperiences: (opts?: {
-    channel?: ByokChannel;
-    provider_id?: string;
-    model_id?: string;
-  }) => {
+  listByokModelExperiences: (
+    opts?: {
+      channel?: ByokChannel;
+      provider_id?: string;
+      model_id?: string;
+    },
+    forceRefresh = false,
+  ) => {
     const params = new URLSearchParams();
     if (opts?.channel) params.set("channel", opts.channel);
     if (opts?.provider_id) params.set("provider_id", opts.provider_id);
     if (opts?.model_id) params.set("model_id", opts.model_id);
     const qs = params.toString();
-    return microFetch<{ models: ByokModelExperienceSummary[] }>(
-      qs ? `/api/micro/byok/experiences?${qs}` : "/api/micro/byok/experiences",
-    );
+    const run = () =>
+      microFetch<{ models: ByokModelExperienceSummary[] }>(
+        qs ? `/api/micro/byok/experiences?${qs}` : "/api/micro/byok/experiences",
+      );
+    if (!isBrowser()) return run();
+    return fetchSwr(`micro:byok:experiences:${qs || "all"}`, run, {
+      freshTtlMs: MICRO_META_FRESH_MS,
+      staleTtlMs: MICRO_STALE_MS,
+      forceRefresh,
+      persistSession: true,
+    });
   },
 
-  createByokModelExperience: (req: CreateByokModelExperienceRequest) =>
-    microFetch<ByokModelExperienceReview>("/api/micro/byok/experiences", {
+  createByokModelExperience: async (req: CreateByokModelExperienceRequest) => {
+    const res = await microFetch<ByokModelExperienceReview>("/api/micro/byok/experiences", {
       method: "POST",
       body: JSON.stringify(req),
-    }),
+    });
+    invalidateSwrPrefix("micro:byok:experiences:");
+    return res;
+  },
 
-  deleteByokModelExperience: (reviewId: string) =>
-    microFetch<void>(`/api/micro/byok/experiences/${encodeURIComponent(reviewId)}`, {
+  deleteByokModelExperience: async (reviewId: string) => {
+    await microFetch<void>(`/api/micro/byok/experiences/${encodeURIComponent(reviewId)}`, {
       method: "DELETE",
-    }),
+    });
+    invalidateSwrPrefix("micro:byok:experiences:");
+  },
 };

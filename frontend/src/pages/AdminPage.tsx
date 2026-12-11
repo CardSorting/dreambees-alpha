@@ -1,7 +1,8 @@
 // [LAYER: UI]
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Database, Package, Plus, RefreshCw, ShieldAlert } from "lucide-react";
-import { api } from "../api/client";
+import { api, apiCache } from "../api/client";
+import { ErrorState, LoadingState } from "../components/StateViews";
 import { useStore } from "../context/StoreContext";
 import {
   formatMoney,
@@ -12,13 +13,22 @@ import {
 } from "../types/store";
 
 export function AdminPage() {
-  const { user, store, refreshStore, notify } = useStore();
+  const { user, authChecked, store, refreshStore, notify } = useStore();
   const [tab, setTab] = useState<"products" | "orders" | "promos" | "pages" | "settings">("products");
 
-  const [products, setProducts] = useState<Product[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
-  const [promos, setPromos] = useState<Promotion[]>([]);
-  const [pages, setPages] = useState<StorePage[]>([]);
+  const [products, setProducts] = useState<Product[]>(
+    () => apiCache.peekAdminProducts()?.products ?? [],
+  );
+  const [orders, setOrders] = useState<Order[]>(() => apiCache.peekAdminOrders()?.orders ?? []);
+  const [promos, setPromos] = useState<Promotion[]>(
+    () => apiCache.peekAdminPromotions()?.promotions ?? [],
+  );
+  const [pages, setPages] = useState<StorePage[]>(() => apiCache.peekAdminPages()?.pages ?? []);
+  const [adminLoading, setAdminLoading] = useState(
+    () => user?.role === "admin" && !apiCache.peekAdminProducts(),
+  );
+  const [adminError, setAdminError] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   // New product form
   const [sku, setSku] = useState("");
@@ -62,22 +72,41 @@ export function AdminPage() {
   );
   const [taxRateBps, setTaxRateBps] = useState(String(store?.tax_rate_bps ?? 825));
 
-  const loadAll = useCallback(async () => {
-    if (user?.role !== "admin") return;
-    const [p, o, pr, pg] = await Promise.all([
-      api.adminListProducts(),
-      api.adminListOrders(),
-      api.adminListPromotions(),
-      api.adminListPages(),
-    ]);
-    setProducts(p.products);
-    setOrders(o.orders);
-    setPromos(pr.promotions);
-    setPages(pg.pages);
-  }, [user]);
+  const loadAll = useCallback(
+    async (force = false) => {
+      if (user?.role !== "admin") return;
+      const seq = ++loadSeqRef.current;
+      const hadCache = !force && Boolean(apiCache.peekAdminProducts());
+      if (!hadCache) setAdminLoading(true);
+      setAdminError(null);
+      try {
+        const [p, o, pr, pg] = await Promise.all([
+          api.adminListProducts(force),
+          api.adminListOrders(force),
+          api.adminListPromotions(force),
+          api.adminListPages(force),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+        setProducts(p.products);
+        setOrders(o.orders);
+        setPromos(pr.promotions);
+        setPages(pg.pages);
+      } catch (err) {
+        if (seq !== loadSeqRef.current) return;
+        if (!hadCache) {
+          setAdminError(err instanceof Error ? err.message : "Failed to load admin workspace");
+        }
+      } finally {
+        if (seq === loadSeqRef.current) {
+          setAdminLoading(false);
+        }
+      }
+    },
+    [user],
+  );
 
   useEffect(() => {
-    loadAll().catch(() => {});
+    void loadAll();
   }, [loadAll]);
 
   useEffect(() => {
@@ -89,6 +118,14 @@ export function AdminPage() {
       setTaxRateBps(String(store.tax_rate_bps));
     }
   }, [store]);
+
+  if (!authChecked) {
+    return (
+      <div className="mx-auto max-w-xl px-4 py-16">
+        <LoadingState label="Verifying admin access…" />
+      </div>
+    );
+  }
 
   if (!user || user.role !== "admin") {
     return (
@@ -250,6 +287,20 @@ export function AdminPage() {
         </div>
       </div>
 
+      {adminError && (
+        <div className="mb-6">
+          <ErrorState
+            title="Unable to load admin workspace"
+            message={adminError}
+            onRetry={() => void loadAll(true)}
+          />
+        </div>
+      )}
+
+      {adminLoading && products.length === 0 && !adminError ? (
+        <LoadingState label="Loading admin workspace…" detail={user.email} onRetry={() => void loadAll(true)} />
+      ) : null}
+
       {tab === "products" && (
         <div className="grid grid-cols-1 gap-8 lg:grid-cols-3">
           <form onSubmit={handleCreateProduct} className="rounded-xl border border-slate-200 bg-white p-5 space-y-3 h-fit">
@@ -301,14 +352,14 @@ export function AdminPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => api.adminAdjustInventory(p.id, 5).then(loadAll)}
+                      onClick={() => api.adminAdjustInventory(p.id, 5).then(() => loadAll(true))}
                       className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-50 cursor-pointer"
                     >
                       +5 Stock
                     </button>
                     <button
                       type="button"
-                      onClick={() => api.adminDeleteProduct(p.id).then(loadAll)}
+                      onClick={() => api.adminDeleteProduct(p.id).then(() => loadAll(true))}
                       className="rounded-md border border-red-200 px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
                     >
                       Delete
@@ -478,7 +529,7 @@ export function AdminPage() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => api.adminTogglePromotion(pr.code, !pr.active).then(loadAll)}
+                  onClick={() => api.adminTogglePromotion(pr.code, !pr.active).then(() => loadAll(true))}
                   className={`rounded-full px-3 py-1 text-xs font-semibold cursor-pointer ${
                     pr.active
                       ? "bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
