@@ -4,20 +4,25 @@
 //! and lazy metadata indexing with a bounded in-memory byte cache so disk-backed
 //! corpora never cause OOM spikes on open or export.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+
 use crate::domain::FabricError;
 use crate::infrastructure::r2_coherence::{
     acquire_lock_at, atomic_write_file, fsync_dir, write_new_file_exclusive, DiskFileLock,
 };
+use crate::plumbing::lru::IntrusiveLru;
 use crate::plumbing::sync::SharedState;
 
 /// Default maximum bytes kept in RAM for disk-backed R2 object reads/writes (64 MiB).
 const DEFAULT_R2_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on distinct entries in the disk-backed R2 RAM cache.
+const DEFAULT_R2_CACHE_MAX_ENTRIES: usize = 8_192;
 
 fn configured_r2_cache_max_bytes() -> usize {
     std::env::var("DREAMBEES_R2_CACHE_MB")
@@ -27,55 +32,6 @@ fn configured_r2_cache_max_bytes() -> usize {
         .unwrap_or(DEFAULT_R2_CACHE_MAX_BYTES)
 }
 
-#[derive(Default)]
-struct BoundedByteCache {
-    entries: HashMap<String, Vec<u8>>,
-    order: VecDeque<String>,
-    bytes: usize,
-    max_bytes: usize,
-}
-
-impl BoundedByteCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            bytes: 0,
-            max_bytes,
-        }
-    }
-
-    fn get(&self, key: &str) -> Option<Vec<u8>> {
-        self.entries.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: String, value: Vec<u8>) {
-        if let Some(prev) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(prev.len());
-        }
-        if self.max_bytes == 0 || value.len() > self.max_bytes {
-            return;
-        }
-        while self.bytes.saturating_add(value.len()) > self.max_bytes {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.bytes = self.bytes.saturating_sub(removed.len());
-            }
-        }
-        self.bytes = self.bytes.saturating_add(value.len());
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
-    }
-
-    fn remove(&mut self, key: &str) {
-        if let Some(prev) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(prev.len());
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct R2ObjectStore {
     /// Used as the full authoritative store when `root_dir.is_none()` (in-memory mode).
@@ -83,8 +39,8 @@ pub struct R2ObjectStore {
     /// Lightweight `key -> byte_size` index when disk-backed (`root_dir.is_some()`),
     /// avoiding eager `fs::read` of gigabytes of shards on `open()`.
     disk_index: SharedState<HashMap<String, usize>>,
-    /// Bounded RAM cache for disk-backed mode.
-    disk_cache: SharedState<BoundedByteCache>,
+    /// O(1) intrusive-arena LRU RAM cache for disk-backed mode (zero tombstone growth; promotes on hit).
+    disk_cache: Arc<Mutex<IntrusiveLru<Vec<u8>>>>,
     pub(crate) cache_bytes: Arc<AtomicUsize>,
     pub(crate) root_dir: Option<PathBuf>,
 }
@@ -94,7 +50,10 @@ impl Default for R2ObjectStore {
         Self {
             objects: SharedState::default(),
             disk_index: SharedState::default(),
-            disk_cache: SharedState::new(BoundedByteCache::new(configured_r2_cache_max_bytes())),
+            disk_cache: Arc::new(Mutex::new(IntrusiveLru::new(
+                DEFAULT_R2_CACHE_MAX_ENTRIES,
+                configured_r2_cache_max_bytes(),
+            ))),
             cache_bytes: Arc::new(AtomicUsize::new(0)),
             root_dir: None,
         }
@@ -123,7 +82,10 @@ impl R2ObjectStore {
         Ok(Self {
             objects: SharedState::default(),
             disk_index: SharedState::new(index),
-            disk_cache: SharedState::new(BoundedByteCache::new(max_cache_bytes)),
+            disk_cache: Arc::new(Mutex::new(IntrusiveLru::new(
+                DEFAULT_R2_CACHE_MAX_ENTRIES,
+                max_cache_bytes,
+            ))),
             cache_bytes: Arc::new(AtomicUsize::new(total_bytes)),
             root_dir: Some(dir),
         })
@@ -214,8 +176,8 @@ impl R2ObjectStore {
             self.update_total_bytes(prev_len, bytes.len());
             drop(idx);
             self.disk_cache
-                .write()
-                .insert(key.to_string(), bytes.to_vec());
+                .lock()
+                .insert(key.to_string(), bytes.to_vec(), bytes.len());
             return Ok(());
         }
         let mut map = self.objects.write();
@@ -252,8 +214,8 @@ impl R2ObjectStore {
             self.cache_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
             drop(idx);
             self.disk_cache
-                .write()
-                .insert(key.to_string(), bytes.to_vec());
+                .lock()
+                .insert(key.to_string(), bytes.to_vec(), bytes.len());
             return Ok(true);
         }
         let mut map = self.objects.write();
@@ -268,7 +230,7 @@ impl R2ObjectStore {
     pub fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, FabricError> {
         let rel = Self::validate_key(key)?;
         if let Some(ref root) = self.root_dir {
-            if let Some(cached) = self.disk_cache.read().get(key) {
+            if let Some(cached) = self.disk_cache.lock().get(key).cloned() {
                 return Ok(Some(cached));
             }
             let full = root.join(&rel);
@@ -281,9 +243,10 @@ impl R2ObjectStore {
                             self.update_total_bytes(prev, bytes.len());
                         }
                     }
+                    let len = bytes.len();
                     self.disk_cache
-                        .write()
-                        .insert(key.to_string(), bytes.clone());
+                        .lock()
+                        .insert(key.to_string(), bytes.clone(), len);
                     return Ok(Some(bytes));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -307,7 +270,7 @@ impl R2ObjectStore {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                 Err(e) => return Err(FabricError::Internal(format!("R2 delete failed: {e}"))),
             };
-            self.disk_cache.write().remove(key);
+            self.disk_cache.lock().remove(key);
             let removed = self.disk_index.write().remove(key);
             if let Some(prev_len) = removed {
                 self.cache_bytes.fetch_sub(prev_len, Ordering::Relaxed);
@@ -358,10 +321,14 @@ impl R2ObjectStore {
 
     pub fn cached_bytes(&self) -> usize {
         if self.root_dir.is_some() {
-            self.disk_cache.read().bytes
+            self.disk_cache.lock().total_bytes()
         } else {
             self.cache_bytes.load(Ordering::Relaxed)
         }
+    }
+
+    pub fn disk_cache_evictions(&self) -> u64 {
+        self.disk_cache.lock().evictions()
     }
 
     pub fn acquire_disk_lock(

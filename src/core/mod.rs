@@ -5,7 +5,7 @@ pub mod capability_adapter;
 pub mod lookup;
 pub mod store_service;
 
-pub use capability_adapter::AlphaCapabilityAdapter;
+pub use capability_adapter::{AlphaCapabilityAdapter, CacheHitStatus};
 pub use lookup::{
     ByokChannelConfigUpdate, ByokChannelInfo, ByokChannelVerifyRequest, ByokOverview,
     CreateByokModelExperienceRequest, GalxLookupKernel, HybridComposeRequest,

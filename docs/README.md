@@ -31,3 +31,15 @@ Welcome to the **Dreambees Omega** documentation portal. All documents follow th
 | **Post-Mortems** | [`post-mortems/README.md`](post-mortems/README.md) | Incident post-mortem template and records |
 | **Roadmap** | [`roadmap/README.md`](roadmap/README.md) | Active (`now`, `next`, `later`) roadmap slices |
 | **Changelog** | [`changelog/README.md`](changelog/README.md) | Change history slices |
+
+## Research & Technical Reports
+
+| Document | Scope |
+|---|---|
+| [ADR: ACI Image Intelligence](ADR_ACI_IMAGE_INTELLIGENCE.md) | Architecture Decision Record for multi-vector ACI image intelligence |
+| [Zenith 2 Technical Report](ZENITH_2_TECHNICAL_REPORT.md) | Composed retrieval, multi-vector MaxSim & ablation study |
+| [Zenith 3 Technical Report](ZENITH_3_TECHNICAL_REPORT.md) | Hard benchmark & grounded dynamic retrieval evaluation |
+| [Zenith 4 Technical Report](ZENITH_4_TECHNICAL_REPORT.md) | Visual grounding audit & pixel alignment analysis |
+| [Zenith 5 Technical Report](ZENITH_5_TECHNICAL_REPORT.md) | Pretrained Apple Vision / SigLIP 2 vision backbone integration |
+| [Zenith 6 Technical Report](ZENITH_6_TECHNICAL_REPORT.md) | Cross-modal region-aware retrieval & space contracts |
+| [Zenith 7 Technical Report](ZENITH_7_TECHNICAL_REPORT.md) | Capability isolation, BYOK App Store & runtime hardening |

@@ -39,7 +39,12 @@ interface MicroFetchOpts extends RequestInit {
 
 const MICRO_TRANSIENT_STATUSES = new Set([502, 503, 504]);
 const MAX_MICRO_ETAGS = 128;
-const microInflightGets = new Map<string, Promise<unknown>>();
+interface MicroInflightGet {
+  promise: Promise<unknown>;
+  controller: AbortController;
+}
+let microHttpEpoch = 0;
+const microInflightGets = new Map<string, MicroInflightGet>();
 const microEtagCache = new Map<string, { etag: string; data: unknown }>();
 
 function setMicroEtag(path: string, etag: string, data: unknown): void {
@@ -52,7 +57,20 @@ function setMicroEtag(path: string, etag: string, data: unknown): void {
   microEtagCache.set(path, { etag, data });
 }
 
+function evictMicroHttpCachesForMutation(): void {
+  microHttpEpoch += 1;
+  microEtagCache.clear();
+  for (const [k, entry] of microInflightGets.entries()) {
+    entry.controller.abort(new DOMException("Mutated", "AbortError"));
+    microInflightGets.delete(k);
+  }
+}
+
 export function clearMicroHttpCaches(): void {
+  microHttpEpoch += 1;
+  for (const entry of microInflightGets.values()) {
+    entry.controller.abort(new DOMException("Cache cleared", "AbortError"));
+  }
   microInflightGets.clear();
   microEtagCache.clear();
 }
@@ -61,10 +79,14 @@ export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Pr
   const { timeoutMs = DEFAULT_MICRO_TIMEOUT_MS, signal: externalSignal, ...rest } = init;
   const method = (rest.method ?? "GET").toUpperCase();
   const isGet = method === "GET" && !rest.body;
+  const capturedEpoch = microHttpEpoch;
+  const dedupeKey = `${capturedEpoch}::${path}`;
 
   if (isGet && !externalSignal) {
-    const existing = microInflightGets.get(path);
-    if (existing) return existing as Promise<T>;
+    const existing = microInflightGets.get(dedupeKey);
+    if (existing && !existing.controller.signal.aborted) {
+      return existing.promise as Promise<T>;
+    }
   }
 
   const headers = new Headers(rest.headers);
@@ -76,8 +98,8 @@ export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Pr
     headers.set("If-None-Match", cachedEtag.etag);
   }
 
+  const controller = new AbortController();
   const run = async (): Promise<T> => {
-    const controller = new AbortController();
     const timer =
       timeoutMs > 0
         ? globalThis.setTimeout(
@@ -106,7 +128,7 @@ export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Pr
         return cachedEtag.data as T;
       }
       if (res.status === 204) {
-        if (!isGet) microEtagCache.clear();
+        if (!isGet) evictMicroHttpCachesForMutation();
         return undefined as T;
       }
       const text = await res.text();
@@ -125,10 +147,12 @@ export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Pr
         throw new Error(msg);
       }
       if (isGet) {
-        const respEtag = res.headers.get("ETag")?.trim();
-        if (respEtag) setMicroEtag(path, respEtag, data);
+        if (capturedEpoch === microHttpEpoch) {
+          const respEtag = res.headers.get("ETag")?.trim();
+          if (respEtag) setMicroEtag(path, respEtag, data);
+        }
       } else {
-        microEtagCache.clear();
+        evictMicroHttpCachesForMutation();
       }
       return data as T;
     } finally {
@@ -140,13 +164,17 @@ export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Pr
   };
 
   if (isGet && !externalSignal) {
-    const p = run().finally(() => {
-      if (microInflightGets.get(path) === p) {
-        microInflightGets.delete(path);
+    const entry: MicroInflightGet = {
+      controller,
+      promise: Promise.resolve(),
+    };
+    entry.promise = run().finally(() => {
+      if (microInflightGets.get(dedupeKey) === entry) {
+        microInflightGets.delete(dedupeKey);
       }
     });
-    microInflightGets.set(path, p);
-    return p;
+    microInflightGets.set(dedupeKey, entry);
+    return entry.promise as Promise<T>;
   }
   return run();
 }

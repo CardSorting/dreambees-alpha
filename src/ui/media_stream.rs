@@ -89,8 +89,8 @@ pub async fn serve_generated_png(
         .unwrap_or(0);
 
     let filename_owned = filename.to_string();
-    let asset = adapter
-        .load_media_cached(filename, len, mtime_ns, move || async move {
+    let (asset, cache_status) = adapter
+        .load_media_cached_traced(filename, len, mtime_ns, move || async move {
             let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
                 .await
                 .map_err(|e| FabricError::Internal(format!("media read task failed: {e}")))?
@@ -118,6 +118,10 @@ pub async fn serve_generated_png(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
+        h.insert(
+            "x-cache",
+            HeaderValue::from_static(cache_status.as_header_value()),
+        );
         return Ok(resp);
     }
 
@@ -126,7 +130,7 @@ pub async fn serve_generated_png(
         match parse_single_byte_range(range_raw, total) {
             Ok(Some((start, end))) => {
                 let slice = asset.bytes[start..=end].to_vec();
-                let mut resp = Response::builder()
+                let resp = Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, "image/png")
                     .header(header::ACCEPT_RANGES, "bytes")
@@ -137,16 +141,13 @@ pub async fn serve_generated_png(
                     )
                     .header(header::CONTENT_LENGTH, slice.len())
                     .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                    .header("x-cache", cache_status.as_header_value())
                     .body(if *method == Method::HEAD {
                         Body::empty()
                     } else {
                         Body::from(slice)
                     })
                     .map_err(|e| FabricError::Internal(e.to_string()))?;
-                resp.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
                 return Ok(resp);
             }
             Err(()) => {
@@ -173,6 +174,7 @@ pub async fn serve_generated_png(
         .header(header::ETAG, asset.etag.as_str())
         .header(header::CONTENT_LENGTH, total)
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header("x-cache", cache_status.as_header_value())
         .body(body)
         .map_err(|e| FabricError::Internal(e.to_string()))?;
     Ok(resp)

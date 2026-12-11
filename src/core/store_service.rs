@@ -320,7 +320,15 @@ impl StoreService {
             if failures.len() >= 10_000 && !failures.contains_key(&email) {
                 failures.retain(|_, (_, until)| *until > now);
                 if failures.len() >= 10_000 {
-                    failures.clear();
+                    // Evict only the lowest-attempt / earliest-expiring entry so email key-spray
+                    // attacks can never wipe active lockouts on targeted victim accounts.
+                    if let Some(evict_email) = failures
+                        .iter()
+                        .min_by_key(|(_, (count, until))| (*count, *until))
+                        .map(|(k, _)| k.clone())
+                    {
+                        failures.remove(&evict_email);
+                    }
                 }
             }
             let entry = failures.entry(email).or_insert((0, now));

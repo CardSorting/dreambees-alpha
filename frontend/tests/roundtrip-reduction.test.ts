@@ -191,3 +191,72 @@ test("lazy-import detects stale chunks and enforces 15s reload cooldown, and Sto
   assert.match(appSrc, /lazyWithRetry/);
   assert.match(appSrc, /RouteChunkPrefetcher/);
 });
+
+test("microFetch epoch fencing blocks stale ETag writeback when a mutation completes mid-flight", async () => {
+  const prevFetch = globalThis.fetch;
+  let resolveSlowGet!: (resp: Response) => void;
+  let seenIfNoneMatchAfterMutation: string | null = null;
+  let getCount = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const hdrs = new Headers(init?.headers);
+
+    if (url === "/api/micro/sessions" && method === "GET") {
+      getCount += 1;
+      if (getCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowGet = resolve;
+        });
+      }
+      seenIfNoneMatchAfterMutation = hdrs.get("If-None-Match");
+      return new Response(JSON.stringify({ sessions: [{ session_id: "s2" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", ETag: 'W/"sessions-v2"' },
+      });
+    }
+
+    if (url === "/api/micro/sessions" && method === "POST") {
+      return new Response(JSON.stringify({ session_id: "s2" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    return new Response("{}", { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    clearMicroHttpCaches();
+
+    // Start slow GET with an external AbortController so the mutation doesn't skip our custom fetch mock
+    // and resolves AFTER the POST completes — epoch guard must reject stale ETag writeback.
+    const slowCtrl = new AbortController();
+    const slowGet = microFetch<{ sessions: unknown[] }>("/api/micro/sessions", {
+      signal: slowCtrl.signal,
+    });
+
+    // Mutation completes while slowGet is still pending -> bumps microHttpEpoch & clears ETag cache.
+    await microFetch("/api/micro/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title: "New" }),
+    });
+
+    // Now the stale GET resolves with an old ETag.
+    resolveSlowGet(
+      new Response(JSON.stringify({ sessions: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", ETag: 'W/"sessions-v1-stale"' },
+      }),
+    );
+    await slowGet;
+
+    // Next GET must NOT send the stale v1 ETag.
+    await microFetch("/api/micro/sessions");
+    assert.equal(seenIfNoneMatchAfterMutation, null);
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearMicroHttpCaches();
+  }
+});

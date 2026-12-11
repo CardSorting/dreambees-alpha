@@ -12,7 +12,10 @@ use crate::domain::{
     ByokAuthScheme, ByokChannel, ByokVerificationState, ByokVerificationStatus, ByokWireProtocol,
     FabricError,
 };
-use crate::infrastructure::providers::common::extract_provider_error;
+use crate::infrastructure::providers::common::{
+    extract_provider_error, read_bounded_text_with_idle_timeout,
+    DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS, MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+};
 use crate::infrastructure::providers::{ByokProviderAdapter, ProviderFuture};
 use crate::infrastructure::sunburst_client::{
     SunburstApiUsage, SunburstClientConfig, SunburstGenerateRequest, SunburstGenerateResult,
@@ -130,7 +133,14 @@ impl ByokProviderAdapter for IdeogramProvider {
             };
 
             let code = response.status().as_u16();
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+                Duration::from_secs(10),
+                "Ideogram verify",
+            )
+            .await
+            .unwrap_or_default();
             let latency_ms = started.elapsed().as_millis() as u64;
 
             if code == 401 || code == 403 {
@@ -218,9 +228,13 @@ impl ByokProviderAdapter for IdeogramProvider {
                 .map_err(|e| FabricError::Internal(format!("Ideogram request failed: {e}")))?;
 
             let status = response.status();
-            let body_text = response.text().await.map_err(|e| {
-                FabricError::Internal(format!("Ideogram response read failed: {e}"))
-            })?;
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+                Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+                "Ideogram",
+            )
+            .await?;
 
             if !status.is_success() {
                 let err_msg = extract_provider_error(status.as_u16(), &endpoint, &body_text);

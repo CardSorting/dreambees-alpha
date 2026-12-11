@@ -13,7 +13,11 @@ use crate::domain::{
     ByokAuthScheme, ByokChannel, ByokVerificationState, ByokVerificationStatus, ByokWireProtocol,
     FabricError,
 };
-use crate::infrastructure::providers::common::{extract_provider_error, persist_or_encode_b64_png};
+use crate::infrastructure::providers::common::{
+    extract_provider_error, persist_or_encode_b64_png, read_bounded_text_with_idle_timeout,
+    DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS, MAX_PROVIDER_IMAGE_RESPONSE_BYTES,
+    MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+};
 use crate::infrastructure::providers::{ByokProviderAdapter, ProviderFuture};
 use crate::infrastructure::sunburst_client::{
     SunburstApiUsage, SunburstClientConfig, SunburstGenerateRequest, SunburstGenerateResult,
@@ -145,7 +149,14 @@ impl ByokProviderAdapter for StabilityProvider {
 
             let status = response.status();
             let code = status.as_u16();
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+                Duration::from_secs(10),
+                "Stability AI verify",
+            )
+            .await
+            .unwrap_or_default();
             let latency_ms = started.elapsed().as_millis() as u64;
 
             if code == 401 || code == 403 {
@@ -244,9 +255,13 @@ impl ByokProviderAdapter for StabilityProvider {
                 .map_err(|e| FabricError::Internal(format!("Stability AI request failed: {e}")))?;
 
             let status = response.status();
-            let body_text = response.text().await.map_err(|e| {
-                FabricError::Internal(format!("Stability AI response read failed: {e}"))
-            })?;
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_IMAGE_RESPONSE_BYTES,
+                Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+                "Stability AI",
+            )
+            .await?;
 
             if !status.is_success() {
                 let err_msg = extract_provider_error(status.as_u16(), &endpoint, &body_text);

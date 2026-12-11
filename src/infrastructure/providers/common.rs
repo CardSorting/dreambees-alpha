@@ -22,6 +22,79 @@ use crate::infrastructure::sunburst_client::{
     SunburstApiUsage, SunburstClient, SunburstClientConfig, SunburstGenerateRequest,
     SunburstGenerateResult,
 };
+use crate::plumbing::crypto::sha256_hex;
+
+/// Maximum per-chunk idle window while streaming upstream HTTP response bodies (30s).
+/// Converts half-open silent upstream TCP stalls into fast retryable timeout errors instead
+/// of hanging an `ExternalBridge` bulkhead permit until full request timeout.
+pub const DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS: u64 = 30_000;
+/// Maximum response body size for text/JSON provider and verification calls (4 MiB).
+pub const MAX_PROVIDER_TEXT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum response body size for base64 image generation payloads (32 MiB).
+pub const MAX_PROVIDER_IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Derives a deterministic, prefix-stable `prompt_cache_key` (`<= 64` chars) from
+/// `(provider_id, model, system_instructions, session_scope)` so upstream KV prefix caches
+/// route multi-turn refinements and transient retries to the same warm cache shard.
+pub fn derive_prompt_cache_key(
+    provider_id: &str,
+    model: &str,
+    system_instructions: &str,
+    session_scope: &str,
+) -> String {
+    let material = format!(
+        "{}\0{}\0{}\0{}",
+        provider_id.trim().to_ascii_lowercase(),
+        model.trim(),
+        system_instructions.trim(),
+        session_scope.trim(),
+    );
+    let digest = sha256_hex(material.as_bytes());
+    format!("db_pc_{}", &digest[..32])
+}
+
+/// Reads an HTTP response body chunk-by-chunk with both a strict byte cap (`max_bytes`)
+/// and a per-chunk idle timeout (`chunk_idle_timeout`), preventing silent half-open TCP
+/// stalls and runaway upstream payloads from exhausting memory or bulkhead permits.
+pub async fn read_bounded_text_with_idle_timeout(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    chunk_idle_timeout: Duration,
+    label: &str,
+) -> Result<String, FabricError> {
+    if let Some(cl) = response.content_length() {
+        if cl as usize > max_bytes {
+            return Err(FabricError::Internal(format!(
+                "{label} response body ({cl} bytes) exceeds {max_bytes} byte safety cap"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    let cap = max_bytes.max(1024);
+    let idle = chunk_idle_timeout.max(Duration::from_millis(50));
+    loop {
+        let next = tokio::time::timeout(idle, response.chunk())
+            .await
+            .map_err(|_| {
+                FabricError::Internal(format!(
+                    "{label} response read timed out after {}ms idle chunk wait",
+                    idle.as_millis()
+                ))
+            })?
+            .map_err(|e| FabricError::Internal(format!("{label} response read failed: {e}")))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        let slice: &[u8] = chunk.as_ref();
+        if buf.len().saturating_add(slice.len()) > cap {
+            return Err(FabricError::Internal(format!(
+                "{label} response body exceeded {cap} byte safety cap"
+            )));
+        }
+        buf.extend_from_slice(slice);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 pub const LUNA_SYSTEM_INSTRUCTIONS: &str = concat!(
     "You are Dreambees Nova's concise Creative Director working alongside a local Traditional ML visual shard index and image renderer. ",
@@ -195,7 +268,14 @@ pub async fn verify_openai_models_endpoint(
 
     let status = response.status();
     let code = status.as_u16();
-    let body_text = response.text().await.unwrap_or_default();
+    let body_text = read_bounded_text_with_idle_timeout(
+        response,
+        MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+        Duration::from_secs(10),
+        "models verify",
+    )
+    .await
+    .unwrap_or_default();
     let latency_ms = started.elapsed().as_millis() as u64;
 
     if code == 401 || code == 403 {
@@ -345,10 +425,13 @@ pub async fn generate_openai_compatible_image(
         .map_err(|e| FabricError::Internal(format!("image generation request failed: {e}")))?;
 
     let status = response.status();
-    let body_text = response
-        .text()
-        .await
-        .map_err(|e| FabricError::Internal(format!("image generation read failed: {e}")))?;
+    let body_text = read_bounded_text_with_idle_timeout(
+        response,
+        MAX_PROVIDER_IMAGE_RESPONSE_BYTES,
+        Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+        "image generation",
+    )
+    .await?;
 
     if !status.is_success() {
         let err_msg = extract_provider_error(status.as_u16(), &endpoint, &body_text);
@@ -407,8 +490,14 @@ pub async fn consult_openai_chat_completions(
     let model = LunaClient::resolve_luna_model_for_config(config);
     let endpoint = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
     let user_input = build_luna_user_input(req);
+    let prompt_cache_key = derive_prompt_cache_key(
+        &config.provider_id,
+        &model,
+        LUNA_SYSTEM_INSTRUCTIONS,
+        &req.session_cache_key,
+    );
 
-    let payload = json!({
+    let mut payload = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": LUNA_SYSTEM_INSTRUCTIONS },
@@ -417,6 +506,17 @@ pub async fn consult_openai_chat_completions(
         "max_tokens": 360,
         "temperature": 0.4,
     });
+    if config.provider_id.eq_ignore_ascii_case("openai")
+        || config
+            .base_url
+            .to_ascii_lowercase()
+            .contains("api.openai.com")
+    {
+        payload["prompt_cache_key"] = json!(prompt_cache_key);
+    }
+    if !req.session_cache_key.trim().is_empty() {
+        payload["user"] = json!(req.session_cache_key);
+    }
 
     let mut builder = http
         .post(&endpoint)
@@ -440,10 +540,13 @@ pub async fn consult_openai_chat_completions(
         .map_err(|e| FabricError::Internal(format!("text AI request failed: {e}")))?;
 
     let status = response.status();
-    let body_text = response
-        .text()
-        .await
-        .map_err(|e| FabricError::Internal(format!("text AI response read failed: {e}")))?;
+    let body_text = read_bounded_text_with_idle_timeout(
+        response,
+        MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+        Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+        "text AI",
+    )
+    .await?;
 
     if !status.is_success() {
         let err_msg = extract_provider_error(status.as_u16(), &endpoint, &body_text);
@@ -537,5 +640,97 @@ fn parse_openai_image_usage(usage: Option<&Value>) -> SunburstApiUsage {
         image_input_tokens,
         image_cached_input_tokens,
         image_output_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn derive_prompt_cache_key_is_deterministic_and_scoped_by_prefix_and_session() {
+        let k1 = derive_prompt_cache_key("openai", "gpt-6-luna", LUNA_SYSTEM_INSTRUCTIONS, "sess1");
+        let k2 = derive_prompt_cache_key("OpenAI", "gpt-6-luna", LUNA_SYSTEM_INSTRUCTIONS, "sess1");
+        let k3 = derive_prompt_cache_key("openai", "gpt-6-luna", LUNA_SYSTEM_INSTRUCTIONS, "sess2");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert!(k1.starts_with("db_pc_"));
+        assert!(k1.len() <= 64);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_text_aborts_silent_half_open_tcp_stall_and_caps_oversized_body() {
+        // 1. Silent half-open stall: sends headers + partial chunk, then stalls forever.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n",
+                )
+                .await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/stall"))
+            .send()
+            .await
+            .expect("send");
+        let t0 = Instant::now();
+        let err = read_bounded_text_with_idle_timeout(
+            resp,
+            64 * 1024,
+            Duration::from_millis(80),
+            "stall-probe",
+        )
+        .await
+        .expect_err("must time out on silent stall");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "idle timeout took too long: {elapsed:?}"
+        );
+        server.abort();
+
+        // 2. Oversized body cap: rejects bodies larger than max_bytes.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.expect("accept2");
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let payload = "x".repeat(4096);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(payload.as_bytes()).await;
+            let _ = sock.flush().await;
+        });
+
+        let resp2 = client
+            .get(format!("http://{addr2}/big"))
+            .send()
+            .await
+            .expect("send2");
+        let cap_err =
+            read_bounded_text_with_idle_timeout(resp2, 1024, Duration::from_secs(2), "cap-probe")
+                .await
+                .expect_err("must reject oversized body");
+        assert!(cap_err.to_string().contains("safety cap"));
+        let _ = server2.await;
     }
 }

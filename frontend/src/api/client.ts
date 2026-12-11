@@ -92,6 +92,7 @@ function setEtagEntry(key: string, etag: string, data: unknown): void {
 }
 
 function evictHttpCachesForMutation(): void {
+  httpEpoch += 1;
   etagCache.clear();
   for (const [k, entry] of inflightGets.entries()) {
     entry.controller.abort(new DOMException("Mutated", "AbortError"));
@@ -133,6 +134,7 @@ async function executeFetch<T>(
   signal: AbortSignal,
   hadAuthToken: boolean,
   etagKey?: string,
+  capturedEpoch?: number,
 ): Promise<T> {
   const method = (init.method ?? "GET").toUpperCase();
   const isGet = method === "GET" && !init.body;
@@ -180,7 +182,7 @@ async function executeFetch<T>(
       retryAfterSecs: Number.isFinite(retryAfterSecs) ? retryAfterSecs : undefined,
     });
   }
-  if (isGet && etagKey) {
+  if (isGet && etagKey && (capturedEpoch === undefined || capturedEpoch === httpEpoch)) {
     const respEtag = res.headers.get("ETag")?.trim();
     if (respEtag) {
       setEtagEntry(etagKey, respEtag, data);
@@ -203,8 +205,9 @@ export async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T
   const method = (rest.method ?? "GET").toUpperCase();
 
   if (method === "GET" && !rest.body) {
+    const capturedEpoch = httpEpoch;
     const authScope = auth ? "auth" : "anon";
-    const dedupeKey = `${httpEpoch}::${path}::${authScope}`;
+    const dedupeKey = `${capturedEpoch}::${path}::${authScope}`;
     const etagKey = `${path}::${authScope}`;
     const existing = inflightGets.get(dedupeKey);
     if (existing && !existing.controller.signal.aborted) {
@@ -233,6 +236,7 @@ export async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T
       effectiveSignal,
       Boolean(auth),
       etagKey,
+      capturedEpoch,
     ).finally(() => {
       if (timer !== undefined) globalThis.clearTimeout(timer);
       if (inflightGets.get(dedupeKey) === entry) {

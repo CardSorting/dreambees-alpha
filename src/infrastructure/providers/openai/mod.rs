@@ -87,7 +87,7 @@ impl ByokProviderAdapter for OpenAiProvider {
         req: &'a LunaConsultRequest,
     ) -> ProviderFuture<'a, Result<LunaConsultResult, FabricError>> {
         Box::pin(async move {
-            match self.luna.consult(config, req).await {
+            match self.luna.consult_with_client(http, config, req).await {
                 Ok(res) => Ok(res),
                 Err(FabricError::Internal(msg))
                     if msg.contains("HTTP 404") || msg.contains("HTTP 405") =>

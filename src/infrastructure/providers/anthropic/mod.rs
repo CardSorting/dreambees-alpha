@@ -13,7 +13,9 @@ use crate::domain::{
 };
 use crate::infrastructure::luna_client::{LunaClient, LunaConsultRequest, LunaConsultResult};
 use crate::infrastructure::providers::common::{
-    build_luna_user_input, extract_provider_error, parse_luna_advice_text, LUNA_SYSTEM_INSTRUCTIONS,
+    build_luna_user_input, extract_provider_error, parse_luna_advice_text,
+    read_bounded_text_with_idle_timeout, DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS,
+    LUNA_SYSTEM_INSTRUCTIONS, MAX_PROVIDER_TEXT_RESPONSE_BYTES,
 };
 use crate::infrastructure::providers::{ByokProviderAdapter, ProviderFuture};
 use crate::infrastructure::sunburst_client::SunburstClientConfig;
@@ -109,7 +111,14 @@ impl ByokProviderAdapter for AnthropicProvider {
 
             let status = response.status();
             let code = status.as_u16();
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+                Duration::from_secs(10),
+                "Anthropic verify",
+            )
+            .await
+            .unwrap_or_default();
             let latency_ms = started.elapsed().as_millis() as u64;
 
             if code == 401 || code == 403 {
@@ -208,7 +217,11 @@ impl ByokProviderAdapter for AnthropicProvider {
             let payload = json!({
                 "model": model,
                 "max_tokens": 360,
-                "system": LUNA_SYSTEM_INSTRUCTIONS,
+                "system": [{
+                    "type": "text",
+                    "text": LUNA_SYSTEM_INSTRUCTIONS,
+                    "cache_control": { "type": "ephemeral" }
+                }],
                 "messages": [{
                     "role": "user",
                     "content": user_input
@@ -228,10 +241,13 @@ impl ByokProviderAdapter for AnthropicProvider {
                 .map_err(|e| FabricError::Internal(format!("Anthropic request failed: {e}")))?;
 
             let status = response.status();
-            let body_text = response
-                .text()
-                .await
-                .map_err(|e| FabricError::Internal(format!("Anthropic read failed: {e}")))?;
+            let body_text = read_bounded_text_with_idle_timeout(
+                response,
+                MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+                Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+                "Anthropic",
+            )
+            .await?;
 
             if !status.is_success() {
                 let err_msg = extract_provider_error(status.as_u16(), &endpoint, &body_text);

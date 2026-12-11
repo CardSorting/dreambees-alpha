@@ -15,6 +15,10 @@ use serde_json::{json, Value};
 use crate::domain::{
     sanitize_untrusted_metadata, CompositionLayers, FabricError, LunaCreativeAdvice, LUNA_MODEL_ID,
 };
+use crate::infrastructure::providers::common::{
+    derive_prompt_cache_key, read_bounded_text_with_idle_timeout,
+    DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS, MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+};
 use crate::infrastructure::sunburst_client::SunburstClientConfig;
 
 /// Request payload sent to `LunaClient::consult`.
@@ -84,6 +88,17 @@ impl LunaClient {
         config: &SunburstClientConfig,
         req: &LunaConsultRequest,
     ) -> Result<LunaConsultResult, FabricError> {
+        self.consult_with_client(&self.http, config, req).await
+    }
+
+    /// Calls `POST {base_url}/responses` using a caller-supplied pooled `reqwest::Client`
+    /// with deterministic `prompt_cache_key` routing and bounded per-chunk idle timeout reads.
+    pub async fn consult_with_client(
+        &self,
+        http: &reqwest::Client,
+        config: &SunburstClientConfig,
+        req: &LunaConsultRequest,
+    ) -> Result<LunaConsultResult, FabricError> {
         let api_key = config.api_key.as_deref().ok_or_else(|| {
             FabricError::BadRequest(
                 "No BYOK API key is configured for Luna art direction (connect one in Settings)"
@@ -127,16 +142,23 @@ impl LunaClient {
             sanitize_untrusted_metadata(&boosts_str)
         );
 
+        let prompt_cache_key = derive_prompt_cache_key(
+            &config.provider_id,
+            &model,
+            instructions,
+            &req.session_cache_key,
+        );
+
         let payload = json!({
             "model": model,
             "instructions": instructions,
             "input": input,
             "max_output_tokens": 360,
             "user": req.session_cache_key,
+            "prompt_cache_key": prompt_cache_key,
         });
 
-        let response = self
-            .http
+        let response = http
             .post(&endpoint)
             .bearer_auth(api_key)
             .timeout(Duration::from_millis(
@@ -148,10 +170,13 @@ impl LunaClient {
             .map_err(|e| FabricError::Internal(format!("gpt-6-luna request failed: {e}")))?;
 
         let status = response.status();
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| FabricError::Internal(format!("gpt-6-luna read failed: {e}")))?;
+        let body_text = read_bounded_text_with_idle_timeout(
+            response,
+            MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+            Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+            "gpt-6-luna",
+        )
+        .await?;
 
         if !status.is_success() {
             let err_msg = serde_json::from_str::<Value>(&body_text)

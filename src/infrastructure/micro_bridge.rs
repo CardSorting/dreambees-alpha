@@ -21,8 +21,12 @@ use crate::domain::{
     WeightIndexBuilder, WeightModelConfig, WeightedInferenceCandidate,
     CURRENT_WEIGHT_MODEL_VERSION,
 };
-use crate::infrastructure::r2_coherence::atomic_write_file;
+use crate::infrastructure::r2_coherence::{atomic_write_file, atomic_write_stream};
 use crate::plumbing::sync::SharedState;
+
+/// Hard upper bound on persisted HEAV3NS-MICRO sessions kept in RAM/disk to prevent
+/// unbounded session map growth and multi-MB flush stalls.
+const MAX_MICRO_SESSIONS: usize = 512;
 
 /// Single step in the HEAV3NS-MICRO zero-LLM execution walkthrough.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,10 +178,13 @@ impl MicroRuntimeBridge {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let snapshot = self.sessions.read().clone();
-        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let _ = atomic_write_file(path, &bytes);
-        }
+        // Stream directly under a shared read guard (zero full-HashMap `.clone()` RAM spike).
+        let guard = self.sessions.read();
+        let _ = atomic_write_stream(path, |writer| {
+            serde_json::to_writer(writer, &*guard).map_err(|e| {
+                FabricError::Internal(format!("failed to serialize micro sessions: {e}"))
+            })
+        });
     }
 
     pub fn create_session(&self, title: Option<String>) -> MicroSession {
@@ -200,7 +207,20 @@ impl MicroRuntimeBridge {
             created_at: now,
             updated_at: now,
         };
-        self.sessions.write().insert(session_id, session.clone());
+        {
+            let mut guard = self.sessions.write();
+            while guard.len() >= MAX_MICRO_SESSIONS {
+                let Some(oldest_id) = guard
+                    .iter()
+                    .min_by_key(|(_, s)| s.updated_at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                guard.remove(&oldest_id);
+            }
+            guard.insert(session_id, session.clone());
+        }
         self.flush_to_disk();
         session
     }

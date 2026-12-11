@@ -16,6 +16,10 @@ use crate::domain::{
     ByokKeySource, ByokVerificationState, ByokVerificationStatus, FabricError, SunburstQuality,
     LUNA_MODEL_ID, SUNBURST_MODEL_ID,
 };
+use crate::infrastructure::providers::common::{
+    read_bounded_text_with_idle_timeout, DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS,
+    MAX_PROVIDER_IMAGE_RESPONSE_BYTES, MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+};
 use crate::infrastructure::r2_coherence::atomic_write_file;
 
 /// Runtime configuration for the `gpt-image-2.6-sunburst` & `gpt-6-luna` BYOK HTTP clients.
@@ -238,10 +242,13 @@ impl SunburstClient {
             .map_err(|e| FabricError::Internal(format!("sunburst request failed: {e}")))?;
 
         let status = response.status();
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| FabricError::Internal(format!("sunburst response read failed: {e}")))?;
+        let body_text = read_bounded_text_with_idle_timeout(
+            response,
+            MAX_PROVIDER_IMAGE_RESPONSE_BYTES,
+            Duration::from_millis(DEFAULT_PROVIDER_CHUNK_IDLE_TIMEOUT_MS),
+            "sunburst",
+        )
+        .await?;
 
         if !status.is_success() {
             let err_msg = serde_json::from_str::<Value>(&body_text)
@@ -367,7 +374,14 @@ impl SunburstClient {
 
         let status = response.status();
         let code = status.as_u16();
-        let body_text = response.text().await.unwrap_or_default();
+        let body_text = read_bounded_text_with_idle_timeout(
+            response,
+            MAX_PROVIDER_TEXT_RESPONSE_BYTES,
+            Duration::from_secs(10),
+            "sunburst verify",
+        )
+        .await
+        .unwrap_or_default();
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let provider_error = serde_json::from_str::<Value>(&body_text)

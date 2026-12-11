@@ -3,6 +3,7 @@
 //! enforcing per-lane bulkhead permits, and returning structured HTTP 429 + Retry-After responses.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     extract::{Request, State},
@@ -86,19 +87,39 @@ pub fn lane_rejection_response(err: &CapabilityAdmissionError) -> Response {
     resp
 }
 
+fn append_server_timing(resp: &mut Response, metric: &str) {
+    if let Ok(val) = HeaderValue::from_str(metric) {
+        resp.headers_mut()
+            .append(axum::http::HeaderName::from_static("server-timing"), val);
+    }
+}
+
 pub async fn capability_isolation_middleware(
     State(capability): State<Arc<AlphaCapabilityAdapter>>,
     req: Request,
     next: Next,
 ) -> Response {
     let lane = classify_http_lane(req.method(), req.uri().path());
+    let wait_start = Instant::now();
     let permit = match capability.acquire(lane).await {
         Ok(p) => p,
-        Err(err) => return lane_rejection_response(&err),
+        Err(err) => {
+            let wait_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+            let mut resp = lane_rejection_response(&err);
+            append_server_timing(&mut resp, &format!("lane_wait;dur={wait_ms:.2}"));
+            return resp;
+        }
     };
+    let wait_ms = wait_start.elapsed().as_secs_f64() * 1000.0;
+    let handler_start = Instant::now();
     let mut resp = next.run(req).await;
+    let handler_ms = handler_start.elapsed().as_secs_f64() * 1000.0;
     drop(permit);
     resp.headers_mut()
         .insert("x-capability-lane", HeaderValue::from_static(lane.as_str()));
+    append_server_timing(
+        &mut resp,
+        &format!("lane_wait;dur={wait_ms:.2}, handler;dur={handler_ms:.2}"),
+    );
     resp
 }

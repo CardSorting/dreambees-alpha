@@ -125,6 +125,13 @@ export function invalidateSwrPrefix(prefix: string): void {
   for (const key of keysToBump) {
     keyEpochs.set(key, currentKeyEpoch(key) + 1);
   }
+  if (keyEpochs.size > MAX_RAM_ENTRIES * 4) {
+    for (const k of Array.from(keyEpochs.keys())) {
+      if (!ramCache.has(k) && !inflight.has(k)) {
+        keyEpochs.delete(k);
+      }
+    }
+  }
   removeSessionPrefix(prefix);
 }
 
@@ -183,6 +190,7 @@ export async function fetchSwr<T>(
       return entry.data;
     }
     if (entry && now < entry.staleUntil) {
+      setRamEntry(key, entry);
       if (!inflight.has(key)) {
         void runAndCache(key, fetcher, freshTtlMs, staleTtlMs, persistSession, false).catch(
           () => undefined,

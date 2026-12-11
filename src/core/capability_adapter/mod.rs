@@ -37,6 +37,24 @@ const EVAL_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MEDIA_CACHE_MAX_ENTRIES: usize = 64;
 const MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+/// Cache resolution outcome surfaced via headless `X-Cache` response headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheHitStatus {
+    Hit,
+    Miss,
+    Coalesced,
+}
+
+impl CacheHitStatus {
+    pub fn as_header_value(self) -> &'static str {
+        match self {
+            Self::Hit => "HIT",
+            Self::Miss => "MISS",
+            Self::Coalesced => "COALESCED",
+        }
+    }
+}
+
 /// Concrete `IAlphaCapabilityAdapter` tailored to Dreambees Alpha's dual Storefront + ACI runtime.
 pub struct AlphaCapabilityAdapter {
     lanes: HashMap<AlphaCapabilityLane, CapabilityBulkhead>,
@@ -130,9 +148,25 @@ impl AlphaCapabilityAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, FabricError>>,
     {
+        self.execute_storefront_json_traced(key, work)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Traced variant returning `(bytes, CacheHitStatus)` for headless `X-Cache` attribution.
+    pub async fn execute_storefront_json_traced<T, F, Fut>(
+        &self,
+        key: &str,
+        work: F,
+    ) -> Result<(Arc<[u8]>, CacheHitStatus), FabricError>
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, FabricError>>,
+    {
         let epoch = self.store_epoch();
         if let Some(hit) = self.storefront_cache.get(key, epoch) {
-            return Ok(hit);
+            return Ok((hit, CacheHitStatus::Hit));
         }
         let flight_key = format!("sf:{key}@{epoch}");
         let (res, coalesced) = self
@@ -154,7 +188,16 @@ impl AlphaCapabilityAdapter {
                 );
             }
         }
-        res
+        res.map(|bytes| {
+            (
+                bytes,
+                if coalesced {
+                    CacheHitStatus::Coalesced
+                } else {
+                    CacheHitStatus::Miss
+                },
+            )
+        })
     }
 
     /// Serves a `GalxLookupKernel::lookup` response as pre-serialized JSON bytes (`lookup_epoch`-coherent).
@@ -168,9 +211,25 @@ impl AlphaCapabilityAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, FabricError>>,
     {
+        self.execute_lookup_json_traced(key, work)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Traced lookup cache variant returning `(bytes, CacheHitStatus)`.
+    pub async fn execute_lookup_json_traced<T, F, Fut>(
+        &self,
+        key: &str,
+        work: F,
+    ) -> Result<(Arc<[u8]>, CacheHitStatus), FabricError>
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, FabricError>>,
+    {
         let epoch = self.lookup_epoch();
         if let Some(hit) = self.lookup_cache.get(key, epoch) {
-            return Ok(hit);
+            return Ok((hit, CacheHitStatus::Hit));
         }
         let flight_key = format!("lk:{key}@{epoch}");
         let (res, coalesced) = self
@@ -192,7 +251,16 @@ impl AlphaCapabilityAdapter {
                 );
             }
         }
-        res
+        res.map(|bytes| {
+            (
+                bytes,
+                if coalesced {
+                    CacheHitStatus::Coalesced
+                } else {
+                    CacheHitStatus::Miss
+                },
+            )
+        })
     }
 
     /// Serves a zero-LLM retrieval / ACI query as pre-serialized JSON bytes (`weight_epoch`-coherent).
@@ -206,9 +274,25 @@ impl AlphaCapabilityAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, FabricError>>,
     {
+        self.execute_retrieval_json_traced(key, work)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Traced retrieval cache variant returning `(bytes, CacheHitStatus)`.
+    pub async fn execute_retrieval_json_traced<T, F, Fut>(
+        &self,
+        key: &str,
+        work: F,
+    ) -> Result<(Arc<[u8]>, CacheHitStatus), FabricError>
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, FabricError>>,
+    {
         let epoch = self.weight_epoch();
         if let Some(hit) = self.retrieval_cache.get(key, epoch) {
-            return Ok(hit);
+            return Ok((hit, CacheHitStatus::Hit));
         }
         let flight_key = format!("rt:{key}@{epoch}");
         let (res, coalesced) = self
@@ -230,7 +314,16 @@ impl AlphaCapabilityAdapter {
                 );
             }
         }
-        res
+        res.map(|bytes| {
+            (
+                bytes,
+                if coalesced {
+                    CacheHitStatus::Coalesced
+                } else {
+                    CacheHitStatus::Miss
+                },
+            )
+        })
     }
 
     /// Serves a deterministic scientific eval report as pre-serialized JSON bytes with single-flight.
@@ -240,9 +333,23 @@ impl AlphaCapabilityAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = T>,
     {
+        self.execute_eval_json_traced(key, work).await.0
+    }
+
+    /// Traced eval cache variant returning `(bytes, CacheHitStatus)`.
+    pub async fn execute_eval_json_traced<T, F, Fut>(
+        &self,
+        key: &str,
+        work: F,
+    ) -> (Arc<[u8]>, CacheHitStatus)
+    where
+        T: Serialize,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
         const DETERMINISTIC_EVAL_EPOCH: u64 = 1;
         if let Some(hit) = self.eval_cache.get(key, DETERMINISTIC_EVAL_EPOCH) {
-            return hit;
+            return (hit, CacheHitStatus::Hit);
         }
         let flight_key = format!("ev:{key}");
         let (bytes, coalesced) = self
@@ -261,7 +368,14 @@ impl AlphaCapabilityAdapter {
                 DETERMINISTIC_EVAL_EPOCH,
             );
         }
-        bytes
+        (
+            bytes,
+            if coalesced {
+                CacheHitStatus::Coalesced
+            } else {
+                CacheHitStatus::Miss
+            },
+        )
     }
 
     /// Serves a stat-verified generated PNG asset from L1 cache or single-flight disk reader.
@@ -276,10 +390,27 @@ impl AlphaCapabilityAdapter {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CachedMediaAsset, FabricError>>,
     {
+        self.load_media_cached_traced(filename, len, mtime_ns, loader)
+            .await
+            .map(|(asset, _)| asset)
+    }
+
+    /// Traced media cache variant returning `(asset, CacheHitStatus)`.
+    pub async fn load_media_cached_traced<F, Fut>(
+        &self,
+        filename: &str,
+        len: u64,
+        mtime_ns: u128,
+        loader: F,
+    ) -> Result<(Arc<CachedMediaAsset>, CacheHitStatus), FabricError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CachedMediaAsset, FabricError>>,
+    {
         const MEDIA_EPOCH: u64 = 1;
         if let Some(hit) = self.media_cache.get(filename, MEDIA_EPOCH) {
             if hit.len == len && hit.mtime_ns == mtime_ns {
-                return Ok(hit);
+                return Ok((hit, CacheHitStatus::Hit));
             }
         }
         let flight_key = format!("md:{filename}:{len}:{mtime_ns}");
@@ -298,7 +429,16 @@ impl AlphaCapabilityAdapter {
                 );
             }
         }
-        res
+        res.map(|asset| {
+            (
+                asset,
+                if coalesced {
+                    CacheHitStatus::Coalesced
+                } else {
+                    CacheHitStatus::Miss
+                },
+            )
+        })
     }
 }
 

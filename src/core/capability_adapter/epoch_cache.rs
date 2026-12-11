@@ -1,8 +1,9 @@
 // [LAYER: CORE]
-//! Generation-stamped amortized O(1) epoch-coherent LRU cache and panic-safe async single-flight
-//! coalescer for Dreambees Alpha's storefront, lookup, multimodal ACI, eval, and media pipelines.
+//! O(1) intrusive-arena epoch-coherent LRU cache and identity-fenced, panic-safe async
+//! single-flight coalescer for Dreambees Alpha's storefront, lookup, multimodal ACI, eval,
+//! and media pipelines.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,135 +11,72 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
-struct CacheEntry<V> {
+use crate::plumbing::lru::IntrusiveLru;
+
+struct EpochEntry<V> {
     value: V,
-    bytes: usize,
     epoch: u64,
-    generation: u64,
 }
 
-struct LruInner<V> {
-    map: HashMap<String, CacheEntry<V>>,
-    order: VecDeque<(String, u64)>,
-    total_bytes: usize,
-    next_gen: u64,
-    hits: u64,
-    misses: u64,
-}
-
-/// Amortized O(1) generation-stamped, byte- and entry-bounded LRU cache with O(1) epoch coherence.
+/// O(1) intrusive-arena, byte- and entry-bounded LRU cache with O(1) epoch coherence
+/// and zero heap allocations on cache hits.
 pub struct EpochBoundedLru<V> {
-    max_entries: usize,
-    max_bytes: usize,
-    inner: Mutex<LruInner<V>>,
+    inner: Mutex<IntrusiveLru<EpochEntry<V>>>,
 }
 
 impl<V: Clone> EpochBoundedLru<V> {
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            max_entries: max_entries.max(1),
-            max_bytes: max_bytes.max(1024),
-            inner: Mutex::new(LruInner {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                total_bytes: 0,
-                next_gen: 1,
-                hits: 0,
-                misses: 0,
-            }),
+            inner: Mutex::new(IntrusiveLru::new(max_entries.max(1), max_bytes.max(1024))),
         }
     }
 
     pub fn get(&self, key: &str, current_epoch: u64) -> Option<V> {
         let mut guard = self.inner.lock();
-        let next_gen = guard.next_gen;
-        let result = if let Some(entry) = guard.map.get_mut(key) {
-            if entry.epoch == current_epoch {
-                entry.generation = next_gen;
-                Some(entry.value.clone())
-            } else {
-                None
+        let is_current = match guard.peek(key) {
+            Some(entry) if entry.epoch == current_epoch => true,
+            Some(_) => false,
+            None => {
+                guard.record_miss();
+                return None;
             }
-        } else {
-            None
         };
-        if let Some(val) = result {
-            guard.next_gen = next_gen.saturating_add(1);
-            guard.order.push_back((key.to_string(), next_gen));
-            guard.hits = guard.hits.saturating_add(1);
-            Self::maybe_compact_order(&mut guard, self.max_entries);
-            Some(val)
+        if is_current {
+            guard.get(key).map(|e| e.value.clone())
         } else {
-            if let Some(stale) = guard.map.remove(key) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(stale.bytes);
-            }
-            guard.misses = guard.misses.saturating_add(1);
+            guard.remove(key);
+            guard.record_miss();
             None
         }
     }
 
     pub fn insert(&self, key: String, value: V, bytes: usize, epoch: u64) {
-        if bytes > self.max_bytes {
-            return;
-        }
         let mut guard = self.inner.lock();
-        if let Some(old) = guard.map.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(old.bytes);
-        }
-        while (guard.map.len() >= self.max_entries
-            || guard.total_bytes.saturating_add(bytes) > self.max_bytes)
-            && !guard.order.is_empty()
-        {
-            let Some((victim_key, victim_gen)) = guard.order.pop_front() else {
-                break;
-            };
-            let is_live = guard
-                .map
-                .get(&victim_key)
-                .map(|e| e.generation == victim_gen)
-                .unwrap_or(false);
-            if is_live {
-                if let Some(removed) = guard.map.remove(&victim_key) {
-                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
-                }
-            }
-        }
-        let gen = guard.next_gen;
-        guard.next_gen = gen.saturating_add(1);
-        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
-        guard.map.insert(
-            key.clone(),
-            CacheEntry {
-                value,
-                bytes,
-                epoch,
-                generation: gen,
-            },
-        );
-        guard.order.push_back((key, gen));
-        Self::maybe_compact_order(&mut guard, self.max_entries);
-    }
-
-    fn maybe_compact_order(guard: &mut LruInner<V>, max_entries: usize) {
-        let cap = max_entries.saturating_mul(4).max(64);
-        if guard.order.len() <= cap {
-            return;
-        }
-        let map = &guard.map;
-        guard
-            .order
-            .retain(|(k, g)| map.get(k).map(|e| e.generation == *g).unwrap_or(false));
+        guard.insert(key, EpochEntry { value, epoch }, bytes);
     }
 
     pub fn stats(&self) -> (usize, usize, u64, u64) {
         let guard = self.inner.lock();
-        (guard.map.len(), guard.total_bytes, guard.hits, guard.misses)
+        (
+            guard.len(),
+            guard.total_bytes(),
+            guard.hits(),
+            guard.misses(),
+        )
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.inner.lock().evictions()
     }
 }
 
-/// Panic-safe async single-flight coalescer collapsing concurrent identical cold misses into 1 run.
+type FlightMap<V> = HashMap<String, (u64, broadcast::Sender<V>)>;
+
+/// Identity-fenced, panic-safe async single-flight coalescer collapsing concurrent identical
+/// cold misses into 1 run without drop-races deleting subsequent leaders for the same key.
 pub struct AsyncSingleFlight<V> {
-    inflight: Arc<Mutex<HashMap<String, broadcast::Sender<V>>>>,
+    inflight: Arc<Mutex<FlightMap<V>>>,
+    next_id: AtomicU64,
     coalesced: AtomicU64,
 }
 
@@ -152,6 +90,7 @@ impl<V: Clone + Send + 'static> AsyncSingleFlight<V> {
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
             coalesced: AtomicU64::new(0),
         }
     }
@@ -163,14 +102,15 @@ impl<V: Clone + Send + 'static> AsyncSingleFlight<V> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = V>,
     {
-        let existing_rx = {
+        let (existing_rx, flight_id) = {
             let mut guard = self.inflight.lock();
-            if let Some(tx) = guard.get(&key) {
-                Some(tx.subscribe())
+            if let Some((_, tx)) = guard.get(&key) {
+                (Some(tx.subscribe()), 0)
             } else {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, _rx) = broadcast::channel(1);
-                guard.insert(key.clone(), tx);
-                None
+                guard.insert(key.clone(), (id, tx));
+                (None, id)
             }
         };
 
@@ -185,20 +125,42 @@ impl<V: Clone + Send + 'static> AsyncSingleFlight<V> {
 
         struct FlightCleanup<T> {
             key: String,
-            map: Arc<Mutex<HashMap<String, broadcast::Sender<T>>>>,
+            flight_id: u64,
+            armed: bool,
+            map: Arc<Mutex<FlightMap<T>>>,
         }
         impl<T> Drop for FlightCleanup<T> {
             fn drop(&mut self) {
-                self.map.lock().remove(&self.key);
+                if !self.armed {
+                    return;
+                }
+                let mut guard = self.map.lock();
+                if guard
+                    .get(&self.key)
+                    .is_some_and(|(id, _)| *id == self.flight_id)
+                {
+                    guard.remove(&self.key);
+                }
             }
         }
 
-        let _cleanup = FlightCleanup {
+        let mut cleanup = FlightCleanup {
             key: key.clone(),
+            flight_id,
+            armed: true,
             map: Arc::clone(&self.inflight),
         };
         let value = work().await;
-        if let Some(tx) = self.inflight.lock().remove(&key) {
+        let removed_tx = {
+            let mut guard = self.inflight.lock();
+            if guard.get(&key).is_some_and(|(id, _)| *id == flight_id) {
+                guard.remove(&key).map(|(_, tx)| tx)
+            } else {
+                None
+            }
+        };
+        cleanup.armed = false;
+        if let Some(tx) = removed_tx {
             let _ = tx.send(value.clone());
         }
         (value, false)
@@ -216,4 +178,66 @@ pub struct CachedMediaAsset {
     pub etag: String,
     pub len: u64,
     pub mtime_ns: u128,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_bounded_lru_evicts_stale_epochs_and_tracks_evictions() {
+        let cache = EpochBoundedLru::new(2, 4096);
+        cache.insert("k1".to_string(), "v1".to_string(), 100, 1);
+        cache.insert("k2".to_string(), "v2".to_string(), 100, 1);
+
+        assert_eq!(cache.get("k1", 1).as_deref(), Some("v1"));
+        // Touching k1 keeps it MRU; inserting k3 evicts k2.
+        cache.insert("k3".to_string(), "v3".to_string(), 100, 1);
+        assert_eq!(cache.evictions(), 1);
+        assert_eq!(cache.get("k2", 1), None);
+        assert_eq!(cache.get("k1", 1).as_deref(), Some("v1"));
+
+        // Bumping epoch invalidates k1 lazily on read and reclaims bytes.
+        assert_eq!(cache.get("k1", 2), None);
+        let (entries, bytes, _, _) = cache.stats();
+        assert_eq!(entries, 1);
+        assert_eq!(bytes, 100);
+    }
+
+    #[tokio::test]
+    async fn single_flight_cleanup_identity_guard_never_deletes_successor_leader() {
+        let sf = Arc::new(AsyncSingleFlight::<u32>::new());
+
+        // Leader 1 executes and completes normally; its disarmed cleanup must never touch a
+        // subsequent Leader 2 registered under the exact same key.
+        let (v1, c1) = sf.execute("hot-key".to_string(), || async { 11 }).await;
+        assert_eq!((v1, c1), (11, false));
+
+        let sf_a = Arc::clone(&sf);
+        let sf_b = Arc::clone(&sf);
+        let (tx_gate, rx_gate) = tokio::sync::oneshot::channel::<()>();
+
+        let h_leader2 = tokio::spawn(async move {
+            sf_a.execute("hot-key".to_string(), move || async move {
+                let _ = rx_gate.await;
+                42
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        let h_follower =
+            tokio::spawn(
+                async move { sf_b.execute("hot-key".to_string(), || async { 999 }).await },
+            );
+
+        tokio::task::yield_now().await;
+        let _ = tx_gate.send(());
+
+        let (v2, c2) = h_leader2.await.expect("leader2");
+        let (vf, cf) = h_follower.await.expect("follower");
+        assert_eq!((v2, c2), (42, false));
+        assert_eq!((vf, cf), (42, true));
+        assert_eq!(sf.coalesced_total(), 1);
+    }
 }
