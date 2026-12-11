@@ -1,5 +1,6 @@
 // [LAYER: UI]
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import {
   api,
   apiCache,
@@ -14,6 +15,48 @@ import { emitCacheInvalidation } from "../lib/cache-bus";
 import type { Cart, PageSummary, PublicUser, StoreConfig } from "../types/store";
 
 const USER_CACHE_KEY = "dreambees_alpha_user_cache_v1";
+const CART_CACHE_KEY = "dreambees_alpha_cart_cache_v1";
+
+export function routeNeedsStoreHydration(pathname: string): boolean {
+  if (
+    pathname === "/" ||
+    pathname === "/create" ||
+    pathname === "/chat" ||
+    pathname.startsWith("/chat/") ||
+    pathname === "/library" ||
+    pathname === "/prompts" ||
+    pathname === "/settings" ||
+    pathname.startsWith("/settings/")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function loadCachedCart(): Cart | null {
+  if (typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(CART_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Cart>;
+    return Array.isArray(parsed?.items) ? (parsed as Cart) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedCart(cart: Cart | null): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (cart) {
+      sessionStorage.setItem(CART_CACHE_KEY, JSON.stringify(cart));
+    } else {
+      sessionStorage.removeItem(CART_CACHE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadCachedUser(): PublicUser | null {
   if (typeof sessionStorage === "undefined" || !getAuthToken()) return null;
@@ -71,12 +114,14 @@ interface StoreContextValue {
 const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const location = useLocation();
+  const needsStore = routeNeedsStoreHydration(location.pathname);
   const initialMeta = apiCache.peekStore();
   const [store, setStore] = useState<StoreConfig | null>(() => initialMeta?.store ?? null);
   const [pages, setPages] = useState<PageSummary[]>(() => initialMeta?.pages ?? []);
-  const [cart, setCart] = useState<Cart | null>(null);
+  const [cart, setCart] = useState<Cart | null>(() => loadCachedCart());
   const [user, setUser] = useState<PublicUser | null>(() => loadCachedUser());
-  const [loading, setLoading] = useState(() => !initialMeta);
+  const [loading, setLoading] = useState(() => needsStore && !initialMeta);
   const [authChecked, setAuthChecked] = useState(() => !getAuthToken() || Boolean(loadCachedUser()));
   const [storeError, setStoreError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
@@ -84,6 +129,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const authEpochRef = useRef(0);
   const lastAuthenticatedAtRef = useRef(0);
+  const bootstrappedRef = useRef(false);
 
   const clearSessionExpired = useCallback(() => setSessionExpired(false), []);
 
@@ -110,6 +156,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const refreshCart = useCallback(async () => {
     try {
       const c = await api.getCart();
+      saveCachedCart(c);
       setCart(c);
     } catch {
       // non-fatal background cart hydration
@@ -150,7 +197,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!needsStore || bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
     const epoch = ++authEpochRef.current;
+    if (!apiCache.peekStore()) setLoading(true);
     void (async () => {
       try {
         await Promise.all([
@@ -164,7 +214,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
     })();
-  }, [refreshStore, refreshCart, hydrateSession]);
+  }, [needsStore, refreshStore, refreshCart, hydrateSession]);
 
   // Global 401 session expiry listener
   useEffect(() => {
@@ -210,6 +260,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const addToCart = useCallback(
     async (productId: string, quantity = 1) => {
       const updated = await api.addCartItem(productId, quantity);
+      saveCachedCart(updated);
       setCart(updated);
       notify("Added to cart");
     },
@@ -218,12 +269,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const updateCartQty = useCallback(async (productId: string, quantity: number) => {
     const updated = await api.updateCartItem(productId, quantity);
+    saveCachedCart(updated);
     setCart(updated);
   }, []);
 
   const removeCartItem = useCallback(
     async (productId: string) => {
       const updated = await api.removeCartItem(productId);
+      saveCachedCart(updated);
       setCart(updated);
       notify("Removed from cart");
     },
@@ -233,6 +286,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const applyPromo = useCallback(
     async (code: string | null) => {
       const updated = await api.applyPromo(code);
+      saveCachedCart(updated);
       setCart(updated);
       if (code && updated.promo_code) {
         notify(`Applied ${updated.promo_code}`);

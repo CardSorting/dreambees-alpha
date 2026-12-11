@@ -272,22 +272,23 @@ impl R2ObjectStore {
                 return Ok(Some(cached));
             }
             let full = root.join(&rel);
-            if full.exists() {
-                let bytes = fs::read(&full)
-                    .map_err(|e| FabricError::Internal(format!("R2 read failed: {e}")))?;
-                {
-                    let mut idx = self.disk_index.write();
-                    let prev = idx.insert(key.to_string(), bytes.len()).unwrap_or(0);
-                    if prev != bytes.len() {
-                        self.update_total_bytes(prev, bytes.len());
+            match fs::read(&full) {
+                Ok(bytes) => {
+                    {
+                        let mut idx = self.disk_index.write();
+                        let prev = idx.insert(key.to_string(), bytes.len()).unwrap_or(0);
+                        if prev != bytes.len() {
+                            self.update_total_bytes(prev, bytes.len());
+                        }
                     }
+                    self.disk_cache
+                        .write()
+                        .insert(key.to_string(), bytes.clone());
+                    return Ok(Some(bytes));
                 }
-                self.disk_cache
-                    .write()
-                    .insert(key.to_string(), bytes.clone());
-                return Ok(Some(bytes));
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(FabricError::Internal(format!("R2 read failed: {e}"))),
             }
-            return Ok(None);
         }
         Ok(self.objects.read().get(key).cloned())
     }
@@ -296,15 +297,15 @@ impl R2ObjectStore {
         let rel = Self::validate_key(key)?;
         if let Some(ref root) = self.root_dir {
             let full = root.join(&rel);
-            let existed_on_disk = if full.exists() {
-                fs::remove_file(&full)
-                    .map_err(|e| FabricError::Internal(format!("R2 delete failed: {e}")))?;
-                if let Some(parent) = full.parent() {
-                    fsync_dir(parent);
+            let existed_on_disk = match fs::remove_file(&full) {
+                Ok(()) => {
+                    if let Some(parent) = full.parent() {
+                        fsync_dir(parent);
+                    }
+                    true
                 }
-                true
-            } else {
-                false
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(FabricError::Internal(format!("R2 delete failed: {e}"))),
             };
             self.disk_cache.write().remove(key);
             let removed = self.disk_index.write().remove(key);

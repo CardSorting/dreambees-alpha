@@ -4,6 +4,8 @@ import { onCacheInvalidation } from "./cache-bus.ts";
 const SESSION_PREFIX = "dreambees_alpha_swr_v1:";
 const DEFAULT_FRESH_TTL_MS = 90_000;
 const DEFAULT_STALE_TTL_MS = 10 * 60 * 1000;
+const MAX_RAM_ENTRIES = 128;
+const MAX_SESSION_ENTRY_BYTES = 256 * 1024;
 
 interface CacheEntry<T = unknown> {
   data: T;
@@ -21,7 +23,22 @@ export interface SwrOptions {
 
 const ramCache = new Map<string, CacheEntry>();
 const inflight = new Map<string, Promise<unknown>>();
-let cacheEpoch = 0;
+const keyEpochs = new Map<string, number>();
+let globalEpoch = 0;
+
+function currentKeyEpoch(key: string): number {
+  return keyEpochs.get(key) ?? 0;
+}
+
+function setRamEntry<T>(key: string, entry: CacheEntry<T>): void {
+  if (ramCache.has(key)) {
+    ramCache.delete(key);
+  } else if (ramCache.size >= MAX_RAM_ENTRIES) {
+    const oldest = ramCache.keys().next().value;
+    if (oldest !== undefined) ramCache.delete(oldest);
+  }
+  ramCache.set(key, entry);
+}
 
 function readSessionEntry<T>(key: string): CacheEntry<T> | null {
   if (typeof sessionStorage === "undefined") return null;
@@ -51,7 +68,9 @@ function readSessionEntry<T>(key: string): CacheEntry<T> | null {
 function writeSessionEntry<T>(key: string, entry: CacheEntry<T>): void {
   if (typeof sessionStorage === "undefined") return;
   try {
-    sessionStorage.setItem(`${SESSION_PREFIX}${key}`, JSON.stringify(entry));
+    const encoded = JSON.stringify(entry);
+    if (encoded.length > MAX_SESSION_ENTRY_BYTES) return;
+    sessionStorage.setItem(`${SESSION_PREFIX}${key}`, encoded);
   } catch {
     // ignore storage quota or private-mode restrictions
   }
@@ -77,23 +96,34 @@ function removeSessionPrefix(prefix: string): void {
 }
 
 export function clearSwrCache(): void {
-  cacheEpoch += 1;
+  globalEpoch += 1;
   ramCache.clear();
   inflight.clear();
+  keyEpochs.clear();
   removeSessionPrefix("");
 }
 
 export function invalidateSwrPrefix(prefix: string): void {
-  cacheEpoch += 1;
+  const keysToBump = new Set<string>();
   for (const key of Array.from(ramCache.keys())) {
     if (key.startsWith(prefix)) {
       ramCache.delete(key);
+      keysToBump.add(key);
     }
   }
   for (const key of Array.from(inflight.keys())) {
     if (key.startsWith(prefix)) {
       inflight.delete(key);
+      keysToBump.add(key);
     }
+  }
+  for (const key of Array.from(keyEpochs.keys())) {
+    if (key.startsWith(prefix)) {
+      keysToBump.add(key);
+    }
+  }
+  for (const key of keysToBump) {
+    keyEpochs.set(key, currentKeyEpoch(key) + 1);
   }
   removeSessionPrefix(prefix);
 }
@@ -106,13 +136,16 @@ export function peekSwr<T>(key: string, persistSession = true): T | null {
   const now = Date.now();
   const ram = ramCache.get(key) as CacheEntry<T> | undefined;
   if (ram) {
-    if (now < ram.staleUntil) return ram.data;
+    if (now < ram.staleUntil) {
+      setRamEntry(key, ram);
+      return ram.data;
+    }
     ramCache.delete(key);
   }
   if (persistSession) {
     const sess = readSessionEntry<T>(key);
     if (sess && now < sess.staleUntil) {
-      ramCache.set(key, sess);
+      setRamEntry(key, sess);
       return sess.data;
     }
   }
@@ -120,10 +153,10 @@ export function peekSwr<T>(key: string, persistSession = true): T | null {
 }
 
 /**
- * Stale-while-revalidate + single-flight deduplicated fetcher.
+ * Stale-while-revalidate + single-flight deduplicated fetcher with per-key epoch fencing.
  * - Fresh hit (< freshTtlMs): returns immediately with 0 network roundtrips.
  * - Stale hit (< staleTtlMs): returns cached data immediately and triggers 1 background refresh.
- * - Miss or forceRefresh: executes 1 deduplicated network fetch and populates L1 + L2.
+ * - Miss or forceRefresh: executes 1 deduplicated network fetch (forceRefresh bypasses stale inflight).
  */
 export async function fetchSwr<T>(
   key: string,
@@ -141,22 +174,25 @@ export async function fetchSwr<T>(
     if (!entry && persistSession) {
       const sess = readSessionEntry<T>(key);
       if (sess) {
-        ramCache.set(key, sess);
+        setRamEntry(key, sess);
         entry = sess;
       }
     }
     if (entry && now < entry.freshUntil) {
+      setRamEntry(key, entry);
       return entry.data;
     }
     if (entry && now < entry.staleUntil) {
       if (!inflight.has(key)) {
-        void runAndCache(key, fetcher, freshTtlMs, staleTtlMs, persistSession).catch(() => undefined);
+        void runAndCache(key, fetcher, freshTtlMs, staleTtlMs, persistSession, false).catch(
+          () => undefined,
+        );
       }
       return entry.data;
     }
   }
 
-  return runAndCache(key, fetcher, freshTtlMs, staleTtlMs, persistSession);
+  return runAndCache(key, fetcher, freshTtlMs, staleTtlMs, persistSession, forceRefresh);
 }
 
 function runAndCache<T>(
@@ -165,14 +201,18 @@ function runAndCache<T>(
   freshTtlMs: number,
   staleTtlMs: number,
   persistSession: boolean,
+  bypassInflight: boolean,
 ): Promise<T> {
-  const existing = inflight.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
+  if (!bypassInflight) {
+    const existing = inflight.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+  }
 
-  const capturedEpoch = cacheEpoch;
+  const capturedGlobal = globalEpoch;
+  const capturedKey = currentKeyEpoch(key);
   const promise = fetcher()
     .then((data) => {
-      if (capturedEpoch === cacheEpoch) {
+      if (capturedGlobal === globalEpoch && capturedKey === currentKeyEpoch(key)) {
         const storedAt = Date.now();
         const entry: CacheEntry<T> = {
           data,
@@ -180,7 +220,7 @@ function runAndCache<T>(
           freshUntil: storedAt + freshTtlMs,
           staleUntil: storedAt + staleTtlMs,
         };
-        ramCache.set(key, entry);
+        setRamEntry(key, entry);
         if (persistSession) {
           writeSessionEntry(key, entry);
         }

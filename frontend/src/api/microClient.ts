@@ -37,56 +37,118 @@ interface MicroFetchOpts extends RequestInit {
   timeoutMs?: number;
 }
 
-async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Promise<T> {
+const MICRO_TRANSIENT_STATUSES = new Set([502, 503, 504]);
+const MAX_MICRO_ETAGS = 128;
+const microInflightGets = new Map<string, Promise<unknown>>();
+const microEtagCache = new Map<string, { etag: string; data: unknown }>();
+
+function setMicroEtag(path: string, etag: string, data: unknown): void {
+  if (microEtagCache.has(path)) {
+    microEtagCache.delete(path);
+  } else if (microEtagCache.size >= MAX_MICRO_ETAGS) {
+    const oldest = microEtagCache.keys().next().value;
+    if (oldest !== undefined) microEtagCache.delete(oldest);
+  }
+  microEtagCache.set(path, { etag, data });
+}
+
+export function clearMicroHttpCaches(): void {
+  microInflightGets.clear();
+  microEtagCache.clear();
+}
+
+export async function microFetch<T>(path: string, init: MicroFetchOpts = {}): Promise<T> {
   const { timeoutMs = DEFAULT_MICRO_TIMEOUT_MS, signal: externalSignal, ...rest } = init;
+  const method = (rest.method ?? "GET").toUpperCase();
+  const isGet = method === "GET" && !rest.body;
+
+  if (isGet && !externalSignal) {
+    const existing = microInflightGets.get(path);
+    if (existing) return existing as Promise<T>;
+  }
+
   const headers = new Headers(rest.headers);
   if (!headers.has("Content-Type") && rest.body) {
     headers.set("Content-Type", "application/json");
   }
-  const controller = new AbortController();
-  const timer =
-    timeoutMs > 0
-      ? globalThis.setTimeout(
-          () => controller.abort(new DOMException("Timeout", "TimeoutError")),
-          timeoutMs,
-        )
-      : undefined;
-  const onExternalAbort = () =>
-    controller.abort(externalSignal?.reason ?? new DOMException("Aborted", "AbortError"));
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      onExternalAbort();
-    } else {
-      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-    }
+  const cachedEtag = isGet ? microEtagCache.get(path) : undefined;
+  if (cachedEtag && !headers.has("If-None-Match")) {
+    headers.set("If-None-Match", cachedEtag.etag);
   }
-  try {
-    const res = await fetch(path, { ...rest, headers, signal: controller.signal });
-    if (res.status === 204) {
-      return undefined as T;
-    }
-    const text = await res.text();
-    let data: unknown = null;
-    if (text) {
-      try {
-        data = JSON.parse(text);
-      } catch {
-        data = { message: text };
+
+  const run = async (): Promise<T> => {
+    const controller = new AbortController();
+    const timer =
+      timeoutMs > 0
+        ? globalThis.setTimeout(
+            () => controller.abort(new DOMException("Timeout", "TimeoutError")),
+            timeoutMs,
+          )
+        : undefined;
+    const onExternalAbort = () =>
+      controller.abort(externalSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
     }
-    if (!res.ok) {
-      const msg =
-        (data as { message?: string; error?: string } | null)?.message ||
-        `Request failed (${res.status})`;
-      throw new Error(msg);
+    try {
+      let res = await fetch(path, { ...rest, headers, signal: controller.signal });
+      if (isGet && MICRO_TRANSIENT_STATUSES.has(res.status) && !controller.signal.aborted) {
+        await new Promise((r) => globalThis.setTimeout(r, 150));
+        if (!controller.signal.aborted) {
+          res = await fetch(path, { ...rest, headers, signal: controller.signal });
+        }
+      }
+      if (res.status === 304 && cachedEtag) {
+        return cachedEtag.data as T;
+      }
+      if (res.status === 204) {
+        if (!isGet) microEtagCache.clear();
+        return undefined as T;
+      }
+      const text = await res.text();
+      let data: unknown = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { message: text };
+        }
+      }
+      if (!res.ok) {
+        const msg =
+          (data as { message?: string; error?: string } | null)?.message ||
+          `Request failed (${res.status})`;
+        throw new Error(msg);
+      }
+      if (isGet) {
+        const respEtag = res.headers.get("ETag")?.trim();
+        if (respEtag) setMicroEtag(path, respEtag, data);
+      } else {
+        microEtagCache.clear();
+      }
+      return data as T;
+    } finally {
+      if (timer !== undefined) globalThis.clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
     }
-    return data as T;
-  } finally {
-    if (timer !== undefined) globalThis.clearTimeout(timer);
-    if (externalSignal) {
-      externalSignal.removeEventListener("abort", onExternalAbort);
-    }
+  };
+
+  if (isGet && !externalSignal) {
+    const p = run().finally(() => {
+      if (microInflightGets.get(path) === p) {
+        microInflightGets.delete(path);
+      }
+    });
+    microInflightGets.set(path, p);
+    return p;
   }
+  return run();
 }
 
 function isBrowser(): boolean {

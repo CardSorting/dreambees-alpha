@@ -69,11 +69,39 @@ interface InflightGet {
   controller: AbortController;
 }
 
+interface EtagCacheEntry {
+  etag: string;
+  data: unknown;
+}
+
+const MAX_ETAG_ENTRIES = 128;
+const TRANSIENT_RETRY_STATUSES = new Set([502, 503, 504]);
+
 let httpEpoch = 0;
 const inflightGets = new Map<string, InflightGet>();
+const etagCache = new Map<string, EtagCacheEntry>();
+
+function setEtagEntry(key: string, etag: string, data: unknown): void {
+  if (etagCache.has(key)) {
+    etagCache.delete(key);
+  } else if (etagCache.size >= MAX_ETAG_ENTRIES) {
+    const oldest = etagCache.keys().next().value;
+    if (oldest !== undefined) etagCache.delete(oldest);
+  }
+  etagCache.set(key, { etag, data });
+}
+
+function evictHttpCachesForMutation(): void {
+  etagCache.clear();
+  for (const [k, entry] of inflightGets.entries()) {
+    entry.controller.abort(new DOMException("Mutated", "AbortError"));
+    inflightGets.delete(k);
+  }
+}
 
 export function clearInflightGets(): void {
   httpEpoch += 1;
+  etagCache.clear();
   for (const entry of inflightGets.values()) {
     entry.controller.abort(new DOMException("Session changed", "AbortError"));
   }
@@ -104,8 +132,27 @@ async function executeFetch<T>(
   headers: Headers,
   signal: AbortSignal,
   hadAuthToken: boolean,
+  etagKey?: string,
 ): Promise<T> {
-  const res = await fetch(path, { ...init, headers, signal });
+  const method = (init.method ?? "GET").toUpperCase();
+  const isGet = method === "GET" && !init.body;
+  const cachedEtag = isGet && etagKey ? etagCache.get(etagKey) : undefined;
+  if (cachedEtag && !headers.has("If-None-Match")) {
+    headers.set("If-None-Match", cachedEtag.etag);
+  }
+
+  let res = await fetch(path, { ...init, headers, signal });
+  if (isGet && TRANSIENT_RETRY_STATUSES.has(res.status) && !signal.aborted) {
+    await new Promise((r) => globalThis.setTimeout(r, 150));
+    if (!signal.aborted) {
+      res = await fetch(path, { ...init, headers, signal });
+    }
+  }
+
+  if (res.status === 304 && cachedEtag) {
+    return cachedEtag.data as T;
+  }
+
   const text = await res.text();
   let data: unknown = null;
   if (text) {
@@ -133,10 +180,16 @@ async function executeFetch<T>(
       retryAfterSecs: Number.isFinite(retryAfterSecs) ? retryAfterSecs : undefined,
     });
   }
+  if (isGet && etagKey) {
+    const respEtag = res.headers.get("ETag")?.trim();
+    if (respEtag) {
+      setEtagEntry(etagKey, respEtag, data);
+    }
+  }
   return data as T;
 }
 
-async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
+export async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, suppressSessionExpired, ...rest } = init;
   const headers = new Headers(rest.headers);
   if (!headers.has("Content-Type") && rest.body) {
@@ -150,7 +203,9 @@ async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
   const method = (rest.method ?? "GET").toUpperCase();
 
   if (method === "GET" && !rest.body) {
-    const dedupeKey = `${httpEpoch}::${path}::${auth ? "auth" : "anon"}`;
+    const authScope = auth ? "auth" : "anon";
+    const dedupeKey = `${httpEpoch}::${path}::${authScope}`;
+    const etagKey = `${path}::${authScope}`;
     const existing = inflightGets.get(dedupeKey);
     if (existing && !existing.controller.signal.aborted) {
       return existing.promise as Promise<T>;
@@ -163,6 +218,10 @@ async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
             timeoutMs,
           )
         : undefined;
+    const effectiveSignal =
+      rest.signal && typeof AbortSignal !== "undefined" && "any" in AbortSignal
+        ? AbortSignal.any([rest.signal, controller.signal])
+        : rest.signal ?? controller.signal;
     const entry: InflightGet = {
       controller,
       promise: Promise.resolve(),
@@ -171,8 +230,9 @@ async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
       path,
       { ...rest, suppressSessionExpired },
       headers,
-      controller.signal,
+      effectiveSignal,
       Boolean(auth),
+      etagKey,
     ).finally(() => {
       if (timer !== undefined) globalThis.clearTimeout(timer);
       if (inflightGets.get(dedupeKey) === entry) {
@@ -191,14 +251,20 @@ async function apiFetch<T>(path: string, init: FetchOpts = {}): Promise<T> {
           timeoutMs,
         )
       : undefined;
+  const effectiveSignal =
+    rest.signal && typeof AbortSignal !== "undefined" && "any" in AbortSignal
+      ? AbortSignal.any([rest.signal, controller.signal])
+      : rest.signal ?? controller.signal;
   try {
-    return await executeFetch<T>(
+    const res = await executeFetch<T>(
       path,
       { ...rest, suppressSessionExpired },
       headers,
-      rest.signal ?? controller.signal,
+      effectiveSignal,
       Boolean(auth),
     );
+    evictHttpCachesForMutation();
+    return res;
   } finally {
     if (timer !== undefined) globalThis.clearTimeout(timer);
   }

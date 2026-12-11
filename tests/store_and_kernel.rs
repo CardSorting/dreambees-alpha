@@ -743,3 +743,95 @@ fn r2_disk_backed_store_enforces_bounded_memory_cache() {
         assert!(reopened.cached_bytes() <= 1024);
     }
 }
+
+#[tokio::test]
+async fn public_storefront_endpoints_emit_etag_cdn_cache_and_304_not_modified() {
+    let store = build_store_service(None).expect("in-memory store");
+    let app = build_router(store);
+
+    // 1. Initial GET /api/store emits ETag + CDN-Cache-Control + Vary
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/store")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let etag1 = resp1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /api/store must emit ETag")
+        .to_string();
+    let cdn_cc = resp1
+        .headers()
+        .get("cdn-cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cdn_cc.contains("s-maxage=60"),
+        "expected CDN-Cache-Control s-maxage=60, got '{cdn_cc}'"
+    );
+
+    // 2. Conditional GET with matching If-None-Match returns 304 Not Modified with empty body
+    let resp_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/store")
+                .header(axum::http::header::IF_NONE_MATCH, etag1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Admin mutation bumps store_epoch so old ETag now returns fresh 200 with a new ETag
+    let (_, login_body) = json_req(
+        &app,
+        "POST",
+        "/api/auth/login",
+        None,
+        None,
+        Some(json!({ "email": "admin@dreambees.local", "password": "admin12345" })),
+    )
+    .await;
+    let adm_tok = login_body["token"].as_str().expect("admin token");
+    let (st, _) = json_req(
+        &app,
+        "PUT",
+        "/api/admin/store",
+        Some(adm_tok),
+        None,
+        Some(json!({ "tagline": "Edge-Optimized Storefront" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/store")
+                .header(axum::http::header::IF_NONE_MATCH, etag1.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let etag2 = resp2
+        .headers()
+        .get(axum::http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_ne!(etag1, etag2, "store mutation must invalidate ETag");
+}

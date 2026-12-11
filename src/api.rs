@@ -27,9 +27,10 @@ use crate::core::{
 use crate::domain::{
     AciDiscoveryQuery, AddCartItemRequest, AdjustInventoryRequest, ByokChannel,
     ChangePasswordRequest, CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest,
-    EvalCase, FabricError, FulfillOrderRequest, LoginRequest, PublicUser, RegisterRequest,
-    TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest,
-    UpsertMediaAssetRequest, UpsertPageRequest, UserRole, ValidatePromoRequest,
+    EvalCase, FabricError, FulfillOrderRequest, IAlphaCapabilityAdapter, LoginRequest, PublicUser,
+    RegisterRequest, TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest,
+    UpdateStoreConfigRequest, UpsertMediaAssetRequest, UpsertPageRequest, UserRole,
+    ValidatePromoRequest,
 };
 use crate::plumbing::crypto::sha256_hex;
 use crate::plumbing::sync::SlidingWindowRateLimiter;
@@ -75,8 +76,10 @@ fn build_cors_layer() -> CorsLayer {
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
+            header::IF_NONE_MATCH,
             header::HeaderName::from_static("x-cart-token"),
         ])
+        .expose_headers([header::ETAG])
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -90,6 +93,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
 
     let mut resp = next.run(req).await;
+    let status = resp.status();
     let headers = resp.headers_mut();
     headers.insert(
         "x-content-type-options",
@@ -117,6 +121,14 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
         headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, max-age=0"),
+        );
+    } else if path.starts_with("/assets/")
+        && status == StatusCode::OK
+        && !headers.contains_key(header::CACHE_CONTROL)
+    {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
         );
     }
     resp
@@ -401,6 +413,65 @@ fn json_bytes_response(bytes: Arc<[u8]>) -> Response {
         .into_response()
 }
 
+fn etag_header_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let clean_etag = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    raw.split(',')
+        .map(str::trim)
+        .any(|cand| cand == "*" || cand.strip_prefix("W/").unwrap_or(cand) == clean_etag)
+}
+
+fn cached_json_bytes_response(
+    req_headers: &HeaderMap,
+    bytes: Arc<[u8]>,
+    etag_tag: &str,
+    epoch: u64,
+) -> Response {
+    let etag = format!("W/\"{etag_tag}-e{epoch}-{}\"", bytes.len());
+    let cdn_header = axum::http::HeaderName::from_static("cdn-cache-control");
+    if etag_header_matches(req_headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (
+                    header::CACHE_CONTROL,
+                    "public, max-age=0, must-revalidate".to_string(),
+                ),
+                (
+                    cdn_header,
+                    "public, s-maxage=60, stale-while-revalidate=300".to_string(),
+                ),
+                (header::VARY, "Accept-Encoding".to_string()),
+            ],
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::ETAG, etag),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=0, must-revalidate".to_string(),
+            ),
+            (
+                cdn_header,
+                "public, s-maxage=60, stale-while-revalidate=300".to_string(),
+            ),
+            (header::VARY, "Accept-Encoding".to_string()),
+        ],
+        Body::from(bytes.to_vec()),
+    )
+        .into_response()
+}
+
 fn map_error(err: FabricError) -> Response {
     let (status, code) = match &err {
         FabricError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
@@ -523,8 +594,9 @@ async fn readyz_handler(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn get_store_handler(State(state): State<AppState>) -> Response {
+async fn get_store_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let store = state.store.clone();
+    let epoch = state.capability.store_epoch();
     match state
         .capability
         .execute_storefront_json("store", move || async move {
@@ -538,15 +610,20 @@ async fn get_store_handler(State(state): State<AppState>) -> Response {
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, "store", epoch),
         Err(e) => map_error(e),
     }
 }
 
-async fn get_page_handler(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+async fn get_page_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Response {
     let key = format!("page:{slug}");
     let store = state.store.clone();
     let slug_owned = slug.clone();
+    let epoch = state.capability.store_epoch();
     match state
         .capability
         .execute_storefront_json(
@@ -555,7 +632,7 @@ async fn get_page_handler(State(state): State<AppState>, Path(slug): Path<String
         )
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, &format!("page-{slug}"), epoch),
         Err(e) => map_error(e),
     }
 }
@@ -568,6 +645,7 @@ struct CatalogQuery {
 
 async fn list_catalog_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<CatalogQuery>,
 ) -> Response {
     let key = format!(
@@ -578,6 +656,8 @@ async fn list_catalog_handler(
     let store = state.store.clone();
     let category = q.category.clone();
     let query = q.q.clone();
+    let epoch = state.capability.store_epoch();
+    let tag = format!("cat-{}", &sha256_hex(key.as_bytes())[..12]);
     match state
         .capability
         .execute_storefront_json(&key, move || async move {
@@ -586,15 +666,20 @@ async fn list_catalog_handler(
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, &tag, epoch),
         Err(e) => map_error(e),
     }
 }
 
-async fn get_product_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn get_product_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
     let key = format!("product:{id}");
     let store = state.store.clone();
     let id_owned = id.clone();
+    let epoch = state.capability.store_epoch();
     match state
         .capability
         .execute_storefront_json(
@@ -603,7 +688,7 @@ async fn get_product_handler(State(state): State<AppState>, Path(id): Path<Strin
         )
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, &format!("prod-{id}"), epoch),
         Err(e) => map_error(e),
     }
 }
@@ -698,9 +783,11 @@ async fn checkout_cart_handler(
         Ok(v) => v,
         Err(e) => return map_error(e),
     };
-    match state.store.checkout_cart(&owner_key, uid, req) {
-        Ok(order) => (StatusCode::CREATED, Json(order)).into_response(),
-        Err(e) => map_error(e),
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.checkout_cart(&owner_key, uid, req)).await {
+        Ok(Ok(order)) => (StatusCode::CREATED, Json(order)).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("checkout task failed: {e}"))),
     }
 }
 
@@ -766,9 +853,12 @@ async fn register_handler(
         return rate_limited_response();
     }
     let guest_tok = extract_cart_token(&headers);
-    match state.store.register_user(req, guest_tok.as_deref()) {
-        Ok(resp) => (StatusCode::CREATED, Json(resp)).into_response(),
-        Err(e) => map_error(e),
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.register_user(req, guest_tok.as_deref())).await
+    {
+        Ok(Ok(resp)) => (StatusCode::CREATED, Json(resp)).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("register task failed: {e}"))),
     }
 }
 
@@ -785,9 +875,11 @@ async fn login_handler(
         return rate_limited_response();
     }
     let guest_tok = extract_cart_token(&headers);
-    match state.store.login_user(req, guest_tok.as_deref()) {
-        Ok(resp) => Json(resp).into_response(),
-        Err(e) => map_error(e),
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.login_user(req, guest_tok.as_deref())).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("login task failed: {e}"))),
     }
 }
 
@@ -809,9 +901,13 @@ async fn change_password_handler(
         Ok(u) => u,
         Err(e) => return map_error(e),
     };
-    match state.store.change_password(&user.id, req) {
-        Ok(resp) => Json(resp).into_response(),
-        Err(e) => map_error(e),
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.change_password(&user.id, req)).await {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!(
+            "change_password task failed: {e}"
+        ))),
     }
 }
 
@@ -1044,9 +1140,11 @@ async fn admin_compact_handler(State(state): State<AppState>, headers: HeaderMap
     if let Err(e) = require_admin(&state.store, &headers) {
         return map_error(e);
     }
-    match state.store.force_compact() {
-        Ok(()) => Json(json!({ "compacted": true })).into_response(),
-        Err(e) => map_error(e),
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.force_compact()).await {
+        Ok(Ok(())) => Json(json!({ "compacted": true })).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!("compact task failed: {e}"))),
     }
 }
 
@@ -1074,12 +1172,15 @@ struct ResolveUrlReq {
 
 async fn lookup_get_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<LookupQueryParams>,
 ) -> Response {
     let prompt = params.q.unwrap_or_default();
     let limit = params.limit.unwrap_or(10);
     let key = format!("{}:{limit}", prompt.trim());
     let kernel = state.store.lookup_kernel();
+    let epoch = state.capability.lookup_epoch();
+    let tag = format!("lkp-{}", &sha256_hex(key.as_bytes())[..12]);
     match state
         .capability
         .execute_lookup_json(&key, move || async move {
@@ -1089,7 +1190,7 @@ async fn lookup_get_handler(
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, &tag, epoch),
         Err(e) => map_error(e),
     }
 }
@@ -1188,9 +1289,13 @@ async fn admin_resolve_lookup_url_handler(
     if let Err(e) = require_admin(&state.store, &headers) {
         return map_error(e);
     }
-    match state.store.lookup_kernel().resolve_mage_url(&req.url) {
-        Ok(trace) => Json(trace).into_response(),
-        Err(e) => map_error(e),
+    let kernel = state.store.lookup_kernel();
+    match tokio::task::spawn_blocking(move || kernel.resolve_mage_url(&req.url)).await {
+        Ok(Ok(trace)) => Json(trace).into_response(),
+        Ok(Err(e)) => map_error(e),
+        Err(e) => map_error(FabricError::Internal(format!(
+            "resolve_url task failed: {e}"
+        ))),
     }
 }
 
@@ -1220,8 +1325,13 @@ async fn admin_lookup_batch_handler(
     if let Err(e) = require_admin(&state.store, &headers) {
         return map_error(e);
     }
-    let report = state.store.lookup_kernel().ingest_batch(req.assets);
-    Json(report).into_response()
+    let kernel = state.store.lookup_kernel();
+    match tokio::task::spawn_blocking(move || kernel.ingest_batch(req.assets)).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => map_error(FabricError::Internal(format!(
+            "ingest_batch task failed: {e}"
+        ))),
+    }
 }
 
 async fn admin_lookup_eval_handler(
@@ -1347,8 +1457,9 @@ async fn micro_weights_status_handler(State(state): State<AppState>) -> Response
     Json(state.store.micro_engine().weights_status()).into_response()
 }
 
-async fn micro_styles_handler(State(state): State<AppState>) -> Response {
+async fn micro_styles_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let engine = state.store.micro_engine().clone();
+    let epoch = state.capability.weight_epoch();
     match state
         .capability
         .execute_retrieval_json("styles", move || async move {
@@ -1359,13 +1470,14 @@ async fn micro_styles_handler(State(state): State<AppState>) -> Response {
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, "styles", epoch),
         Err(e) => map_error(e),
     }
 }
 
-async fn micro_moods_handler(State(state): State<AppState>) -> Response {
+async fn micro_moods_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let engine = state.store.micro_engine().clone();
+    let epoch = state.capability.weight_epoch();
     match state
         .capability
         .execute_retrieval_json("moods", move || async move {
@@ -1376,7 +1488,7 @@ async fn micro_moods_handler(State(state): State<AppState>) -> Response {
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, "moods", epoch),
         Err(e) => map_error(e),
     }
 }
@@ -1688,10 +1800,13 @@ async fn micro_aci_similar_handler(
 
 async fn micro_aci_understand_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(image_id): Path<String>,
 ) -> Response {
     let key = format!("understand:{}", image_id.trim());
     let engine = state.store.micro_engine().clone();
+    let epoch = state.capability.weight_epoch();
+    let tag = format!("und-{}", &sha256_hex(key.as_bytes())[..12]);
     match state
         .capability
         .execute_retrieval_json(&key, move || async move {
@@ -1701,13 +1816,14 @@ async fn micro_aci_understand_handler(
         })
         .await
     {
-        Ok(bytes) => json_bytes_response(bytes),
+        Ok(bytes) => cached_json_bytes_response(&headers, bytes, &tag, epoch),
         Err(e) => map_error(e),
     }
 }
 
 async fn micro_aci_eval_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
     let k = q.k.unwrap_or(3);
@@ -1721,7 +1837,7 @@ async fn micro_aci_eval_handler(
                 .unwrap_or_else(|_| crate::domain::AciRetrievalEvaluator::run_standard_benchmark(k))
         })
         .await;
-    json_bytes_response(bytes)
+    cached_json_bytes_response(&headers, bytes, &format!("eval-{k}"), 1)
 }
 
 async fn micro_aci_compose_retrieve_handler(
@@ -1749,6 +1865,7 @@ async fn micro_aci_compose_retrieve_handler(
 
 async fn micro_aci_ablation_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
     let k = q.k.unwrap_or(3);
@@ -1764,11 +1881,12 @@ async fn micro_aci_ablation_handler(
                 })
         })
         .await;
-    json_bytes_response(bytes)
+    cached_json_bytes_response(&headers, bytes, &format!("ablation-{k}"), 1)
 }
 
 async fn micro_aci_zenith3_eval_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
     let k = q.k.unwrap_or(3);
@@ -1784,11 +1902,12 @@ async fn micro_aci_zenith3_eval_handler(
                 })
         })
         .await;
-    json_bytes_response(bytes)
+    cached_json_bytes_response(&headers, bytes, &format!("zenith3-{k}"), 1)
 }
 
 async fn micro_aci_zenith4_eval_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<AciEvalQuery>,
 ) -> Response {
     let k = q.k.unwrap_or(3);
@@ -1802,7 +1921,7 @@ async fn micro_aci_zenith4_eval_handler(
                 .unwrap_or_else(|_| crate::domain::AciRetrievalEvaluator::run_zenith4_audit(k))
         })
         .await;
-    json_bytes_response(bytes)
+    cached_json_bytes_response(&headers, bytes, &format!("zenith4-{k}"), 1)
 }
 
 async fn micro_aci_vision_status_handler(State(state): State<AppState>) -> Response {
