@@ -38,7 +38,7 @@ pub struct LunaConsultResult {
 }
 
 /// Lightweight Responses API client for `gpt-6-luna`.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct LunaClient {
     http: reqwest::Client,
 }
@@ -68,7 +68,16 @@ impl LunaClient {
             .unwrap_or_else(|| LUNA_MODEL_ID.to_string())
     }
 
-    /// Calls `POST {base_url}/responses` with `model: "gpt-6-luna"` and a compact,
+    pub fn resolve_luna_model_for_config(config: &SunburstClientConfig) -> String {
+        let configured = config.luna_model.trim();
+        if !configured.is_empty() {
+            configured.to_string()
+        } else {
+            Self::resolve_luna_model()
+        }
+    }
+
+    /// Calls `POST {base_url}/responses` with the configured Luna model and a compact,
     /// prefix-cached art-direction system instruction + current composition context.
     pub async fn consult(
         &self,
@@ -77,11 +86,12 @@ impl LunaClient {
     ) -> Result<LunaConsultResult, FabricError> {
         let api_key = config.api_key.as_deref().ok_or_else(|| {
             FabricError::BadRequest(
-                "OPENAI_API_KEY is not configured for gpt-6-luna escalation".to_string(),
+                "No BYOK API key is configured for Luna art direction (connect one in Settings)"
+                    .to_string(),
             )
         })?;
 
-        let model = Self::resolve_luna_model();
+        let model = Self::resolve_luna_model_for_config(config);
         let endpoint = format!("{}/responses", config.base_url.trim_end_matches('/'));
 
         let instructions = concat!(

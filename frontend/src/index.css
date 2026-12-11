@@ -76,6 +76,12 @@
   cursor: not-allowed;
 }
 
+.nova-btn:focus-visible,
+.nova-input:focus-visible {
+  outline: 2px solid var(--nova-focus);
+  outline-offset: 2px;
+}
+
 .nova-btn-primary {
   background: var(--nova-accent);
   color: var(--nova-accent-ink);

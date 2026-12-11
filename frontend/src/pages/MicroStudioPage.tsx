@@ -8,13 +8,16 @@ import {
   ChevronRight,
   Database,
   Dices,
+  ExternalLink,
   Heart,
   History,
   Image as ImageIcon,
   Keyboard,
+  KeyRound,
   Layers,
   Lock,
   MessageSquare,
+  MessageSquareText,
   Palette,
   PanelLeft,
   Pencil,
@@ -24,30 +27,33 @@ import {
   RotateCcw,
   Search,
   Settings,
-  ShieldCheck,
   Smile,
   Sparkles,
   Square,
-  Store,
   Trash2,
   Unlock,
   Wand2,
   X,
 } from "lucide-react";
 import { microApi } from "../api/microClient";
+import { byokChannelRouter } from "../byok/router";
+import { ByokSettingsPanel } from "../components/ByokSettingsPanel";
 import { NovaImageDialog, type LibraryImageEntry } from "../components/NovaImageDialog";
-import type {
-  CompositionLayerPatch,
-  CompositionLayers,
-  CreativeIntent,
-  HybridExecutionMode,
-  HybridModelInfo,
-  LunaEscalationPolicy,
-  MicroSession,
-  MicroSessionSummary,
-  MoodCollectionItem,
-  StyleCollectionItem,
-  WeightEngineStatus,
+import {
+  formatByokKeySource,
+  formatByokStatusSummary,
+  type ByokOverview,
+  type CompositionLayerPatch,
+  type CompositionLayers,
+  type CreativeIntent,
+  type HybridExecutionMode,
+  type HybridModelInfo,
+  type LunaEscalationPolicy,
+  type MicroSession,
+  type MicroSessionSummary,
+  type MoodCollectionItem,
+  type StyleCollectionItem,
+  type WeightEngineStatus,
 } from "../types/micro";
 
 const INTENT_LABELS: Record<CreativeIntent, string> = {
@@ -64,6 +70,7 @@ const STORAGE_KEYS = {
   favorites: "dreambees_nova_favorites_v1",
   prompts: "dreambees_nova_prompts_v1",
   sidebarCompact: "dreambees_nova_sidebar_compact_v1",
+  byokHintDismissed: "dreambees_nova_byok_hint_dismissed_v1",
 } as const;
 
 const SURPRISE_PROMPTS = [
@@ -248,6 +255,8 @@ const ROUTE_FOR_PAGE: Record<NovaPage, string> = {
   settings: "/settings",
 };
 
+type SettingsSection = "overview" | "image" | "text";
+
 function pageFromPathname(pathname: string): NovaPage {
   if (pathname.startsWith("/chat")) return "chat";
   if (pathname.startsWith("/library")) return "library";
@@ -255,6 +264,30 @@ function pageFromPathname(pathname: string): NovaPage {
   if (pathname.startsWith("/settings")) return "settings";
   return "create";
 }
+
+function settingsSectionFromPathname(pathname: string): SettingsSection {
+  if (pathname.startsWith("/settings/byok/image")) return "image";
+  if (pathname.startsWith("/settings/byok/text")) return "text";
+  return "overview";
+}
+
+const SETTINGS_SECTION_META: Record<SettingsSection, { title: string; description: string }> = {
+  overview: {
+    title: "Settings — Dreambees Nova Studio",
+    description:
+      "Manage BYOK connections for image models and AI text models, plus your local workspace index.",
+  },
+  image: {
+    title: "Image Models BYOK — Settings — Dreambees Nova Studio",
+    description:
+      "Connect and verify OpenAI-compatible image generation models via /api/micro/byok/image.",
+  },
+  text: {
+    title: "AI Text Models BYOK — Settings — Dreambees Nova Studio",
+    description:
+      "Connect and verify AI text and reasoning models via /api/micro/byok/text.",
+  },
+};
 
 const PAGE_METADATA: Record<NovaPage, { title: string; description: string }> = {
   create: {
@@ -285,6 +318,7 @@ export function MicroStudioPage() {
   const { sessionId: routeSessionId } = useParams<{ sessionId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const page = pageFromPathname(location.pathname);
+  const settingsSection = settingsSectionFromPathname(location.pathname);
 
   const setPage = useCallback(
     (next: NovaPage) => {
@@ -303,7 +337,7 @@ export function MicroStudioPage() {
   const [rebuilding, setRebuilding] = useState(false);
 
   // Create composer state (hydrated from URL query params when present)
-  const [createPrompt, setCreatePrompt] = useState("");
+  const [createPrompt, setCreatePrompt] = useState<string>(() => searchParams.get("prompt") ?? "");
   const [resultCount, setResultCount] = useState<number>(1);
   const [aspectRatio, setAspectRatio] = useState<string>(() => {
     const r = searchParams.get("ratio");
@@ -349,11 +383,13 @@ export function MicroStudioPage() {
   const [lunaPolicy, setLunaPolicy] = useState<LunaEscalationPolicy>("auto");
   const [hybridQuality, setHybridQuality] = useState<"low" | "medium" | "high">("medium");
   const [hybridModel, setHybridModel] = useState<HybridModelInfo | null>(null);
+  const [byokOverview, setByokOverview] = useState<ByokOverview | null>(null);
+  const byokDefaultsSyncedRef = useRef(false);
+  const [byokHintDismissed, setByokHintDismissed] = useState<boolean>(() =>
+    safeReadJson<boolean>(STORAGE_KEYS.byokHintDismissed, false),
+  );
   const [editingLayersTurnId, setEditingLayersTurnId] = useState<string | null>(null);
   const [layerDraft, setLayerDraft] = useState<CompositionLayers | null>(null);
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [baseUrlDraft, setBaseUrlDraft] = useState("");
-  const [savingHybridConfig, setSavingHybridConfig] = useState(false);
   const [submittingChat, setSubmittingChat] = useState(false);
   const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(null);
   const [pinnedRef, setPinnedRef] = useState<{ url: string; id: string } | null>(null);
@@ -421,9 +457,17 @@ export function MicroStudioPage() {
 
   const refreshHybridModel = useCallback(async () => {
     try {
-      const info = await microApi.hybridModelInfo();
+      const [info, overview] = await Promise.all([
+        microApi.hybridModelInfo(),
+        microApi.byokOverview(),
+      ]);
       setHybridModel(info);
-      setBaseUrlDraft((prev) => (prev ? prev : info.base_url));
+      setByokOverview(overview);
+      if (!byokDefaultsSyncedRef.current) {
+        byokDefaultsSyncedRef.current = true;
+        setHybridMode(info.default_mode);
+        setLunaPolicy(info.default_luna_policy);
+      }
     } catch {
       // Non-fatal
     }
@@ -466,6 +510,10 @@ export function MicroStudioPage() {
   useEffect(() => {
     safeWriteJson(STORAGE_KEYS.sidebarCompact, sidebarCompact);
   }, [sidebarCompact]);
+
+  useEffect(() => {
+    safeWriteJson(STORAGE_KEYS.byokHintDismissed, byokHintDismissed);
+  }, [byokHintDismissed]);
 
   // Hydrate style/mood selection from URL query params once collections load
   useEffect(() => {
@@ -515,7 +563,8 @@ export function MicroStudioPage() {
 
   // Dynamic per-route document title, meta description, and canonical link
   useEffect(() => {
-    const meta = PAGE_METADATA[page];
+    const meta =
+      page === "settings" ? SETTINGS_SECTION_META[settingsSection] : PAGE_METADATA[page];
     const resolvedTitle =
       page === "chat" && activeSession?.title
         ? `${activeSession.title} — Chat — Dreambees Nova Studio`
@@ -533,7 +582,7 @@ export function MicroStudioPage() {
       const url = `${window.location.origin}${location.pathname}${location.search}`;
       canonicalEl.setAttribute("href", url);
     }
-  }, [page, activeSession?.title, location.pathname, location.search]);
+  }, [page, settingsSection, activeSession?.title, location.pathname, location.search]);
 
   // Sync deep-linked /chat/:sessionId URL to active session
   useEffect(() => {
@@ -817,30 +866,6 @@ export function MicroStudioPage() {
     }
   };
 
-  const handleSaveHybridConfig = async (clearKey = false) => {
-    setSavingHybridConfig(true);
-    try {
-      const updated = await microApi.updateHybridConfig({
-        api_key: !clearKey && apiKeyDraft.trim() ? apiKeyDraft.trim() : undefined,
-        clear_api_key: clearKey || undefined,
-        base_url: baseUrlDraft.trim() || undefined,
-        default_mode: hybridMode,
-        default_luna_policy: lunaPolicy,
-      });
-      setHybridModel(updated);
-      setApiKeyDraft("");
-      showToast(
-        clearKey
-          ? "Cleared Sunburst API key (local Traditional ML active)"
-          : "Saved gpt-image-2.6-sunburst configuration",
-      );
-    } catch {
-      showToast("Failed to update hybrid model settings");
-    } finally {
-      setSavingHybridConfig(false);
-    }
-  };
-
   const handleNewChat = async () => {
     setChatError(null);
     try {
@@ -1029,11 +1054,27 @@ export function MicroStudioPage() {
           <Link
             to="/settings"
             aria-label="Settings"
-            className={`inline-flex h-10 w-10 items-center justify-center rounded-lg md:hidden ${
+            className={`relative inline-flex h-10 w-10 items-center justify-center rounded-lg md:hidden ${
               page === "settings" ? "bg-[#292a2b] text-[#edab93]" : "text-[#b5b2af]"
             }`}
           >
             <Settings className="h-5 w-5" />
+            {(byokOverview?.image.api_key_configured || byokOverview?.text.api_key_configured) && (
+              <span
+                aria-hidden="true"
+                className={`absolute right-2 top-2 h-2 w-2 rounded-full ${
+                  byokOverview.image.verification?.status === "verified" ||
+                  byokOverview.text.verification?.status === "verified"
+                    ? "bg-[#b0d3bb]"
+                    : byokOverview.image.verification?.status === "invalid_key" ||
+                        byokOverview.image.verification?.status === "unreachable" ||
+                        byokOverview.text.verification?.status === "invalid_key" ||
+                        byokOverview.text.verification?.status === "unreachable"
+                      ? "bg-[#ffb3b3]"
+                      : "bg-[#edab93]"
+                }`}
+              />
+            )}
           </Link>
         </div>
 
@@ -1110,7 +1151,11 @@ export function MicroStudioPage() {
           </button>
           <Link
             to="/settings"
-            title="Settings"
+            title={
+              hybridModel?.api_key_configured
+                ? "Settings · BYOK key connected"
+                : "Settings · Connect your API key (optional)"
+            }
             aria-label="Settings"
             aria-current={page === "settings" ? "page" : undefined}
             className={`flex min-h-[46px] items-center gap-3 rounded-lg px-3 py-2.5 text-[14px] font-medium transition ${
@@ -1121,9 +1166,28 @@ export function MicroStudioPage() {
                 : "text-[#b5b2af] hover:bg-[#202122] hover:text-[#f3f0ec]"
             }`}
           >
-            <Settings
-              className={`h-[19px] w-[19px] ${page === "settings" ? "text-[#edab93]" : ""}`}
-            />
+            <span className="relative inline-flex shrink-0">
+              <Settings
+                className={`h-[19px] w-[19px] ${page === "settings" ? "text-[#edab93]" : ""}`}
+              />
+              {(byokOverview?.image.api_key_configured ||
+                byokOverview?.text.api_key_configured) && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ${
+                    byokOverview.image.verification?.status === "verified" ||
+                    byokOverview.text.verification?.status === "verified"
+                      ? "bg-[#b0d3bb]"
+                      : byokOverview.image.verification?.status === "invalid_key" ||
+                          byokOverview.image.verification?.status === "unreachable" ||
+                          byokOverview.text.verification?.status === "invalid_key" ||
+                          byokOverview.text.verification?.status === "unreachable"
+                        ? "bg-[#ffb3b3]"
+                        : "bg-[#edab93]"
+                  }`}
+                />
+              )}
+            </span>
             <span className={sidebarCompact ? "hidden" : "hidden lg:inline"}>Settings</span>
           </Link>
         </div>
@@ -2192,6 +2256,57 @@ export function MicroStudioPage() {
                         )}
                       </div>
                     )}
+                    {/* Non-blocking Contextual BYOK Onboarding Hint */}
+                    {byokOverview &&
+                      !byokOverview.image.api_key_configured &&
+                      (hybridMode === "sunburst" || !byokHintDismissed) && (
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[#3c3c3d] bg-[#1b1c1d] px-3 py-2 text-[12px] text-[#d7d3cf]">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#edab93]" />
+                            <span className="min-w-0">
+                              {hybridMode === "sunburst"
+                                ? "Sunburst mode requires a connected Image BYOK key. Connect yours or switch back to Hybrid ($0.00 local ML)."
+                                : "Local ML is active at $0.00. Bring your own keys for Image models or AI Text generation."}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            {hybridMode === "sunburst" && (
+                              <button
+                                type="button"
+                                onClick={() => setHybridMode("hybrid")}
+                                className="rounded-md border border-[#3c3c3d] bg-[#202122] px-2.5 py-1 text-[11.5px] font-medium text-[#d7d3cf] transition hover:bg-[#292a2b]"
+                              >
+                                Use Hybrid
+                              </button>
+                            )}
+                            <Link
+                              to="/settings/byok/image"
+                              className="inline-flex items-center gap-1 rounded-md bg-[#edab93] px-2.5 py-1 text-[11.5px] font-semibold text-[#271b16] transition hover:bg-[#f5bca8]"
+                            >
+                              Image models
+                              <ArrowRight className="h-3 w-3" />
+                            </Link>
+                            {hybridMode !== "sunburst" && (
+                              <>
+                                <Link
+                                  to="/settings/byok/text"
+                                  className="inline-flex items-center gap-1 rounded-md border border-[#3c3c3d] bg-[#202122] px-2.5 py-1 text-[11.5px] font-medium text-[#d7d3cf] transition hover:bg-[#292a2b]"
+                                >
+                                  Text AI
+                                </Link>
+                                <button
+                                  type="button"
+                                  aria-label="Dismiss BYOK setup hint"
+                                  onClick={() => setByokHintDismissed(true)}
+                                  className="rounded-md p-1 text-[#a19e9c] transition hover:bg-[#292a2b] hover:text-[#f3f0ec]"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     <div className="rounded-[12px] border border-[#3c3c3d] bg-[#202122] p-2.5 focus-within:border-[#edab93]">
                       <textarea
                         rows={2}
@@ -2510,193 +2625,384 @@ export function MicroStudioPage() {
             </section>
           )}
 
-          {/* ==================== SETTINGS VIEW ==================== */}
+          {/* ==================== SETTINGS VIEW (/settings, /settings/byok/image, /settings/byok/text) ==================== */}
           {page === "settings" && (
-            <section aria-labelledby="settings-title" className="max-w-[920px]">
-              <div className="mb-7">
+            <section
+              aria-labelledby="settings-title"
+              className={`${settingsSection === "overview" ? "max-w-[920px]" : "max-w-[1060px]"} pb-12`}
+            >
+              <div className="mb-5">
                 <h1
                   id="settings-title"
-                  className="text-[30px] font-semibold leading-[1.2] tracking-[-0.035em] text-[#f3f0ec]"
+                  className="text-[30px] font-semibold leading-[1.2] tracking-[-0.03em] text-[#f3f0ec]"
                 >
-                  Settings
+                  {settingsSection === "image"
+                    ? "Image Models BYOK"
+                    : settingsSection === "text"
+                      ? "AI Text Models BYOK"
+                      : "Settings"}
                 </h1>
-                <p className="mt-2 text-[13px] text-[#b5b2af]">
-                  Manage your local Dreambees Nova workspace.
+                <p className="mt-1.5 max-w-[65ch] text-[13.5px] leading-[1.55] text-[#b5b2af]">
+                  {settingsSection === "image"
+                    ? "Manage your dedicated BYOK image generation endpoint, provider links, and model key."
+                    : settingsSection === "text"
+                      ? "Manage your dedicated BYOK text generation & reasoning endpoint, provider links, and model key."
+                      : "Configure independent BYOK keys for image models and AI text models, and manage your local Dreambees Nova workspace."}
                 </p>
               </div>
 
-              {/* Local Index Section */}
-              <section className="border-t border-[#303132] py-6">
-                <div className="mb-4 flex items-center justify-between gap-4">
-                  <h2 className="flex items-center gap-2 text-[16px] font-semibold text-[#f3f0ec]">
-                    <Database className="h-4 w-4 text-[#edab93]" /> Local Workspace Index
-                  </h2>
-                  <span className="rounded-[6px] border border-[#3c3c3d] px-2.5 py-1 font-mono text-[11px] uppercase text-[#f3f0ec]">
-                    {weightsStatus?.state ?? "loading"}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => void handleRebuildIndex()}
-                  disabled={rebuilding || weightsStatus?.state === "building"}
-                  className="nova-btn nova-btn-primary"
-                >
-                  <RefreshCw
-                    className={`h-4 w-4 ${
-                      rebuilding || weightsStatus?.state === "building" ? "animate-spin" : ""
-                    }`}
-                  />
-                  {weightsStatus?.state === "building"
-                    ? `Indexing (${progressPct}%)…`
-                    : "Refresh index"}
-                </button>
-              </section>
-
-              {/* Hybrid Generative Model (gpt-image-2.6-sunburst + Traditional ML) */}
-              <section className="border-t border-[#303132] py-6">
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-[16px] font-semibold text-[#f3f0ec]">
-                      Hybrid Generative Model ·{" "}
-                      <span className="font-mono text-[#edab93]">
-                        {hybridModel?.model ?? "gpt-image-2.6-sunburst"}
-                      </span>
-                    </h2>
-                    <p className="mt-0.5 text-[12.5px] text-[#a19e9c]">
-                      Offloads repeatable tasks to local Traditional ML; escalates complex creative
-                      reasoning to{" "}
-                      <code className="text-[#d7d3cf]">
-                        {hybridModel?.luna_model ?? "gpt-6-luna"}
-                      </code>{" "}
-                      (<code className="text-[#a19e9c]">/v1/responses</code>) and renders via{" "}
-                      <code className="text-[#d7d3cf]">gpt-image-2.6-sunburst</code>.
-                    </p>
-                  </div>
-                  <span
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
-                      hybridModel?.api_key_configured
-                        ? "border-[#3c5945] bg-[#1e2d23] text-[#b0d3bb]"
-                        : "border-[#3c3c3d] bg-[#202122] text-[#b5b2af]"
-                    }`}
-                  >
-                    {hybridModel?.api_key_configured
-                      ? "Sunburst API Connected"
-                      : "Local Traditional ML Fallback"}
-                  </span>
-                </div>
-
-                {/* Exact Rate Card Table */}
-                <div className="mb-5 overflow-x-auto rounded-[10px] border border-[#303132] bg-[#202122]">
-                  <table className="w-full text-left text-[12.5px]">
-                    <thead>
-                      <tr className="border-b border-[#303132] text-[11px] uppercase tracking-wider text-[#a19e9c]">
-                        <th className="px-4 py-2.5">Modality</th>
-                        <th className="px-4 py-2.5">Input / 1M</th>
-                        <th className="px-4 py-2.5">Output / 1M</th>
-                        <th className="px-4 py-2.5">Cached Input / 1M</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#303132] font-mono text-[#f3f0ec]">
-                      <tr>
-                        <td className="px-4 py-2.5 font-sans font-medium">Image</td>
-                        <td className="px-4 py-2.5">
-                          ${(hybridModel?.pricing.image_input_per_million_usd ?? 4.0).toFixed(2)}
-                        </td>
-                        <td className="px-4 py-2.5">
-                          ${(hybridModel?.pricing.image_output_per_million_usd ?? 15.0).toFixed(2)}
-                        </td>
-                        <td className="px-4 py-2.5 text-[#b0d3bb]">
-                          $
-                          {(
-                            hybridModel?.pricing.image_cached_input_per_million_usd ?? 1.0
-                          ).toFixed(2)}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td className="px-4 py-2.5 font-sans font-medium">Text</td>
-                        <td className="px-4 py-2.5">
-                          ${(hybridModel?.pricing.text_input_per_million_usd ?? 2.5).toFixed(2)}
-                        </td>
-                        <td className="px-4 py-2.5 text-[#a19e9c]">—</td>
-                        <td className="px-4 py-2.5 text-[#b0d3bb]">
-                          $
-                          {(
-                            hybridModel?.pricing.text_cached_input_per_million_usd ?? 0.625
-                          ).toFixed(3)}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <label className="block">
-                    <span className="text-[11.5px] font-medium text-[#b5b2af]">
-                      OpenAI / Sunburst API Key (in-memory only)
-                    </span>
-                    <input
-                      type="password"
-                      value={apiKeyDraft}
-                      onChange={(e) => setApiKeyDraft(e.target.value)}
-                      placeholder={
-                        hybridModel?.api_key_configured
-                          ? "•••••••••••••••• (configured)"
-                          : "sk-..."
-                      }
-                      className="nova-input mt-1"
-                    />
-                  </label>
-                  <label className="block">
-                    <span className="text-[11.5px] font-medium text-[#b5b2af]">
-                      API Base URL
-                    </span>
-                    <input
-                      type="url"
-                      value={baseUrlDraft}
-                      onChange={(e) => setBaseUrlDraft(e.target.value)}
-                      placeholder="https://api.openai.com/v1"
-                      className="nova-input mt-1"
-                    />
-                  </label>
-                </div>
-
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={savingHybridConfig}
-                    onClick={() => void handleSaveHybridConfig(false)}
-                    className="nova-btn nova-btn-primary"
-                  >
-                    Save Sunburst config
-                  </button>
-                  {hybridModel?.api_key_configured && (
-                    <button
-                      type="button"
-                      disabled={savingHybridConfig}
-                      onClick={() => void handleSaveHybridConfig(true)}
-                      className="nova-btn"
+              {/* Dedicated Settings Route Navigation */}
+              <nav
+                aria-label="Settings sections"
+                className="mb-6 flex flex-wrap items-center gap-1.5 border-b border-[#303132] pb-3.5"
+              >
+                {(
+                  [
+                    {
+                      id: "overview",
+                      to: "/settings",
+                      label: "Overview",
+                      connected: false,
+                      verified: false,
+                    },
+                    {
+                      id: "image",
+                      to: "/settings/byok/image",
+                      label: "Image Models",
+                      connected: Boolean(byokOverview?.image.api_key_configured),
+                      verified: byokOverview?.image.verification.status === "verified",
+                    },
+                    {
+                      id: "text",
+                      to: "/settings/byok/text",
+                      label: "AI Text Models",
+                      connected: Boolean(byokOverview?.text.api_key_configured),
+                      verified: byokOverview?.text.verification.status === "verified",
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = settingsSection === item.id;
+                  return (
+                    <Link
+                      key={item.id}
+                      to={item.to}
+                      aria-current={active ? "page" : undefined}
+                      className={`inline-flex min-h-[38px] items-center gap-2 rounded-[8px] border px-3.5 py-1.5 text-[13px] font-medium transition ${
+                        active
+                          ? "border-[#edab93] bg-[#2a211d] text-[#f3f0ec]"
+                          : "border-transparent text-[#b5b2af] hover:bg-[#202122] hover:text-[#f3f0ec]"
+                      }`}
                     >
-                      Clear API key
-                    </button>
-                  )}
-                </div>
-              </section>
+                      {item.id === "image" && (
+                        <ImageIcon
+                          className={`h-3.5 w-3.5 ${active ? "text-[#edab93]" : "text-[#a19e9c]"}`}
+                        />
+                      )}
+                      {item.id === "text" && (
+                        <MessageSquareText
+                          className={`h-3.5 w-3.5 ${active ? "text-[#edab93]" : "text-[#a19e9c]"}`}
+                        />
+                      )}
+                      <span>{item.label}</span>
+                      {item.connected && (
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            item.verified ? "bg-[#b0d3bb]" : "bg-[#edab93]"
+                          }`}
+                        />
+                      )}
+                    </Link>
+                  );
+                })}
+              </nav>
 
-              {/* Workspace Links */}
-              <section className="border-t border-[#303132] py-6">
-                <h2 className="mb-3 text-[16px] font-semibold text-[#f3f0ec]">
-                  Dreambees Modules
-                </h2>
-                <div className="flex flex-wrap gap-3">
-                  <Link to="/store" className="nova-btn">
-                    <Store className="h-4 w-4" /> Storefront
-                  </Link>
-                  <Link to="/admin" className="nova-btn">
-                    <ShieldCheck className="h-4 w-4" /> Admin Console
-                  </Link>
-                </div>
-              </section>
+              {/* Dedicated Image Models BYOK Route */}
+              {settingsSection === "image" && (
+                <ByokSettingsPanel
+                  channel="image"
+                  channelInfo={byokOverview?.image ?? null}
+                  onChannelInfoChange={(updated) => {
+                    setByokOverview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            image: updated,
+                            capabilities: {
+                              ...prev.capabilities,
+                              image_generation_ready: updated.api_key_configured,
+                            },
+                          }
+                        : prev,
+                    );
+                    void refreshHybridModel();
+                  }}
+                  onToast={showToast}
+                />
+              )}
+
+              {/* Dedicated AI Text Models BYOK Route */}
+              {settingsSection === "text" && (
+                <ByokSettingsPanel
+                  channel="text"
+                  channelInfo={byokOverview?.text ?? null}
+                  onChannelInfoChange={(updated) => {
+                    setByokOverview((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            text: updated,
+                            capabilities: {
+                              ...prev.capabilities,
+                              luna_director_ready: updated.api_key_configured,
+                              semantic_vision_ready: updated.api_key_configured,
+                            },
+                          }
+                        : prev,
+                    );
+                    void refreshHybridModel();
+                  }}
+                  onToast={showToast}
+                />
+              )}
+
+              {/* Settings Overview Route (/settings) */}
+              {settingsSection === "overview" && (
+                <>
+                  <section aria-labelledby="byok-directory-heading" className="py-2">
+                    <div className="mb-4">
+                      <h2
+                        id="byok-directory-heading"
+                        className="flex items-center gap-2 text-[17px] font-semibold tracking-[-0.02em] text-[#f3f0ec]"
+                      >
+                        <KeyRound className="h-4 w-4 text-[#edab93]" />
+                        Bring Your Own Key (BYOK)
+                      </h2>
+                      <p className="mt-1 max-w-[64ch] text-[13px] leading-[1.55] text-[#b5b2af]">
+                        Image generation and AI text models use separate URL schemas and independent
+                        keys, so you can pair any image provider with any text AI provider.
+                      </p>
+                    </div>
+
+                    <div className="divide-y divide-[#303132] rounded-[12px] border border-[#3c3c3d] bg-[#202122]">
+                      {(
+                        [
+                          {
+                            channel: "image" as const,
+                            title: "Image Models BYOK",
+                            subtitle:
+                              "12 providers: OpenAI Sunburst / GPT Image 2, Google Nano Banana 3, BFL FLUX 3, fal.ai, Replicate, Ideogram v3, Stability AI, xAI, Together, OpenRouter, or LiteLLM.",
+                            route: "/settings/byok/image",
+                            apiSchema: "/api/micro/byok/image",
+                            browseLabel: "Image model directory",
+                            browseUrl:
+                              byokOverview?.image.presets.find(
+                                (p) => p.id === byokOverview.image.provider_id,
+                              )?.models_url ??
+                              "https://platform.openai.com/docs/guides/image-generation",
+                            info: byokOverview?.image ?? null,
+                          },
+                          {
+                            channel: "text" as const,
+                            title: "AI Text Models BYOK",
+                            subtitle:
+                              "14 providers: OpenAI GPT-6, Anthropic Claude 5.5, Google Gemini 4, DeepSeek V4, Mistral 4, Cohere Command A, Cerebras, Fireworks AI, OpenRouter, Groq, xAI, Together, or Ollama.",
+                            route: "/settings/byok/text",
+                            apiSchema: "/api/micro/byok/text",
+                            browseLabel: "Text model directory",
+                            browseUrl:
+                              byokOverview?.text.presets.find(
+                                (p) => p.id === byokOverview.text.provider_id,
+                              )?.models_url ?? "https://platform.openai.com/docs/models",
+                            info: byokOverview?.text ?? null,
+                          },
+                        ] as const
+                      ).map((row) => {
+                        const status = formatByokStatusSummary(
+                          Boolean(row.info?.api_key_configured),
+                          row.info?.verification.status,
+                        );
+                        const pillClass =
+                          status.tone === "success"
+                            ? "border-[#3c5945] bg-[#1b2b20] text-[#b0d3bb]"
+                            : status.tone === "danger"
+                              ? "border-[#6e3f43] bg-[#2c1b1d] text-[#ffb3b3]"
+                              : status.tone === "accent"
+                                ? "border-[#5d4338] bg-[#2a201b] text-[#edab93]"
+                                : "border-[#3c3c3d] bg-[#171819] text-[#b5b2af]";
+
+                        return (
+                          <div
+                            key={row.channel}
+                            className="flex flex-col justify-between gap-4 p-5 sm:flex-row sm:items-center"
+                          >
+                            <div className="min-w-0 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {row.channel === "image" ? (
+                                  <ImageIcon className="h-4 w-4 text-[#edab93]" />
+                                ) : (
+                                  <MessageSquareText className="h-4 w-4 text-[#edab93]" />
+                                )}
+                                <h3 className="text-[15px] font-semibold text-[#f3f0ec]">
+                                  {row.title}
+                                </h3>
+                                <span
+                                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${pillClass}`}
+                                >
+                                  {status.label}
+                                </span>
+                              </div>
+                              <p className="max-w-[58ch] text-[12.5px] leading-[1.5] text-[#b5b2af]">
+                                {row.subtitle}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                {(row.info?.presets ?? byokChannelRouter.fallbackPresets(row.channel))
+                                  .slice(0, 7)
+                                  .map((preset) => {
+                                    const guide = byokChannelRouter.factory.getGuide(
+                                      preset.id,
+                                      row.channel,
+                                    );
+                                    return (
+                                      <span
+                                        key={preset.id}
+                                        title={`${preset.name} — ${guide.bestFor}`}
+                                        style={{
+                                          backgroundColor: guide.accent.bg,
+                                          borderColor: guide.accent.border,
+                                          color: guide.accent.text,
+                                        }}
+                                        className="inline-flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-mono text-[10px] font-semibold"
+                                      >
+                                        {guide.monogram}
+                                      </span>
+                                    );
+                                  })}
+                                <span className="pl-1 text-[11px] text-[#8d8a88]">
+                                  +
+                                  {Math.max(
+                                    0,
+                                    (
+                                      row.info?.presets ??
+                                      byokChannelRouter.fallbackPresets(row.channel)
+                                    ).length - 7,
+                                  )}{" "}
+                                  more
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11.5px] text-[#a19e9c]">
+                                <code className="rounded-[5px] border border-[#303132] bg-[#171819] px-1.5 py-0.5 font-mono text-[11px] text-[#d7d3cf]">
+                                  {row.apiSchema}
+                                </code>
+                                {row.info?.api_key_configured ? (
+                                  <>
+                                    <span className="font-mono text-[#edab93]">
+                                      {row.info.key_hint}
+                                    </span>
+                                    <span>{formatByokKeySource(row.info.key_source)}</span>
+                                    <span className="font-mono text-[#d7d3cf]">
+                                      {row.info.model}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <span>Not connected · Local ML fallback active</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              <a
+                                href={row.browseUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="nova-btn !min-h-[38px] !px-3 !text-[12px]"
+                              >
+                                {row.browseLabel}
+                                <ExternalLink className="h-3.5 w-3.5" />
+                              </a>
+                              <Link
+                                to={row.route}
+                                className={`nova-btn !min-h-[38px] !px-3.5 !text-[12px] ${
+                                  row.info?.api_key_configured ? "" : "nova-btn-primary"
+                                }`}
+                              >
+                                {row.info?.api_key_configured ? "Manage" : "Configure"}
+                                <ArrowRight className="h-3.5 w-3.5" />
+                              </Link>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {/* Local Workspace Index Section */}
+                  <section className="mt-7 border-t border-[#303132] py-7">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="max-w-[60ch]">
+                        <h2 className="flex items-center gap-2 text-[17px] font-semibold tracking-[-0.02em] text-[#f3f0ec]">
+                          <Database className="h-4 w-4 text-[#edab93]" />
+                          Local Workspace Index
+                        </h2>
+                        <p className="mt-1 text-[13px] leading-[1.55] text-[#b5b2af]">
+                          Powers instant zero-cost Traditional ML retrieval and creative grounding
+                          from your local sharded corpus.
+                        </p>
+                      </div>
+                      <span className="rounded-full border border-[#3c3c3d] bg-[#202122] px-2.5 py-1 font-mono text-[11px] uppercase text-[#f3f0ec]">
+                        {weightsStatus?.state ?? "loading"}
+                      </span>
+                    </div>
+
+                    {weightsStatus && (
+                      <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        <div>
+                          <div className="text-[11px] text-[#a19e9c]">Indexed assets</div>
+                          <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[#f3f0ec]">
+                            {weightsStatus.stats.total_docs.toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-[#a19e9c]">Shards loaded</div>
+                          <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[#f3f0ec]">
+                            {weightsStatus.stats.total_shards_loaded.toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-[#a19e9c]">Vocabulary terms</div>
+                          <div className="mt-0.5 font-mono text-[14px] font-semibold tabular-nums text-[#f3f0ec]">
+                            {weightsStatus.stats.vocab_size.toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[11px] text-[#a19e9c]">Weight cache</div>
+                          <div className="mt-0.5 text-[13px] font-medium text-[#f3f0ec]">
+                            {weightsStatus.cache_available ? "Warm on disk" : "In memory"}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="mt-4">
+                      <button
+                        type="button"
+                        onClick={() => void handleRebuildIndex()}
+                        disabled={rebuilding || weightsStatus?.state === "building"}
+                        className="nova-btn"
+                      >
+                        <RefreshCw
+                          className={`h-4 w-4 ${
+                            rebuilding || weightsStatus?.state === "building" ? "animate-spin" : ""
+                          }`}
+                        />
+                        {weightsStatus?.state === "building"
+                          ? `Indexing (${progressPct}%)…`
+                          : "Refresh index"}
+                      </button>
+                    </div>
+                  </section>
+                </>
+              )}
             </section>
           )}
         </main>

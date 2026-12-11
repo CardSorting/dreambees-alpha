@@ -639,10 +639,14 @@ impl PretrainedVisionClient {
                 "OPENAI_API_KEY not configured for pretrained vision".to_string(),
             )
         })?;
-        let model = std::env::var("LUNA_MODEL")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "gpt-6-luna".to_string());
+        let model = if !config.luna_model.trim().is_empty() {
+            config.luna_model.trim().to_string()
+        } else {
+            std::env::var("LUNA_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "gpt-6-luna".to_string())
+        };
         let endpoint = format!("{}/responses", config.base_url.trim_end_matches('/'));
         let data_url = if png_base64.trim().starts_with("data:") {
             png_base64.trim().to_string()

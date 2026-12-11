@@ -14,6 +14,7 @@ import { PageView } from "./pages/PageView";
 import { AccountPage } from "./pages/AccountPage";
 import { AdminPage } from "./pages/AdminPage";
 import { MicroStudioPage } from "./pages/MicroStudioPage";
+import { LandingPage } from "./pages/LandingPage";
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -54,7 +55,7 @@ export function App() {
       <BrowserRouter>
         <StoreProvider>
           <Routes>
-            <Route path="/" element={<Navigate to="/create" replace />} />
+            <Route path="/" element={<LandingPage />} />
             <Route element={<MicroStudioPage />}>
               <Route path="/create" element={null} />
               <Route path="/chat" element={null} />
@@ -62,6 +63,8 @@ export function App() {
               <Route path="/library" element={null} />
               <Route path="/prompts" element={null} />
               <Route path="/settings" element={null} />
+              <Route path="/settings/byok/image" element={null} />
+              <Route path="/settings/byok/text" element={null} />
             </Route>
             <Route
               path="/store"

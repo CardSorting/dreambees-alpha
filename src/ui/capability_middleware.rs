@@ -37,6 +37,9 @@ pub fn classify_http_lane(method: &Method, path: &str) -> AlphaCapabilityLane {
         return AlphaCapabilityLane::EvalAndRebuild;
     }
     if path == "/api/micro/hybrid/compose"
+        || path == "/api/micro/hybrid/verify"
+        || path == "/api/micro/byok/image/verify"
+        || path == "/api/micro/byok/text/verify"
         || path == "/api/micro/aci/vision-encode"
         || path == "/api/micro/aci/region-encode"
         || path == "/api/micro/aci/cross-modal-index"

@@ -48,6 +48,119 @@ export interface MicroTraceStep {
 
 export type HybridExecutionMode = "hybrid" | "local_ml" | "sunburst";
 export type LunaEscalationPolicy = "auto" | "always" | "off";
+export type ByokChannel = "image" | "text";
+export type ByokProviderCategory = "cloud" | "gateway" | "local";
+export type ByokWireProtocol =
+  | "open_ai_images"
+  | "open_ai_responses"
+  | "open_ai_chat"
+  | "anthropic_messages"
+  | "gemini_open_ai"
+  | "bfl_flux"
+  | "fal_run"
+  | "replicate_predictions"
+  | "ideogram_v3"
+  | "stability_v2_beta";
+export type ByokAuthScheme =
+  | "bearer"
+  | "anthropic_api_key"
+  | "bfl_x_key"
+  | "fal_key"
+  | "ideogram_api_key";
+export type ByokCircuitState = "closed" | "degraded" | "open";
+
+export interface ByokProviderHealth {
+  provider_id: string;
+  circuit_state: ByokCircuitState;
+  success_count: number;
+  failure_count: number;
+  consecutive_failures: number;
+  avg_latency_ms: number | null;
+  last_error: string | null;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  retry_after_secs: number | null;
+}
+export type ByokKeySource = "none" | "environment" | "memory" | "vault";
+export type ByokVerificationStatus =
+  | "unverified"
+  | "verified"
+  | "invalid_key"
+  | "unreachable"
+  | "error";
+
+export interface ByokRouteDescriptor {
+  provider_id: string;
+  display_name: string;
+  channel: ByokChannel;
+  wire_protocol: ByokWireProtocol;
+  auth_scheme: ByokAuthScheme;
+  base_url: string;
+  model: string;
+  supports_keyless: boolean;
+}
+
+export interface RegisteredProviderSummary {
+  id: string;
+  display_name: string;
+  supported_channels: ByokChannel[];
+  auth_scheme: ByokAuthScheme;
+  image_protocol: ByokWireProtocol | null;
+  text_protocol: ByokWireProtocol | null;
+  supports_keyless: boolean;
+}
+
+export interface ByokVerificationState {
+  status: ByokVerificationStatus;
+  checked_at: string | null;
+  latency_ms: number | null;
+  message: string | null;
+  http_status: number | null;
+  models_count: number | null;
+  model_found: boolean | null;
+  image_model_found: boolean | null;
+  luna_model_found: boolean | null;
+}
+
+export interface ByokProviderPreset {
+  id: string;
+  channel: ByokChannel;
+  category: ByokProviderCategory;
+  wire_protocol: ByokWireProtocol;
+  auth_scheme: ByokAuthScheme;
+  name: string;
+  description: string;
+  base_url: string;
+  default_model: string;
+  recommended_models: string[];
+  default_image_model: string;
+  default_luna_model: string;
+  key_placeholder: string;
+  key_prefix_hint: string | null;
+  docs_url: string;
+  models_url: string;
+  requires_api_key: boolean;
+  supports_responses_api: boolean;
+  recommended: boolean;
+}
+
+export interface ByokCapabilities {
+  local_ml_ready: boolean;
+  image_generation_ready: boolean;
+  luna_director_ready: boolean;
+  semantic_vision_ready: boolean;
+}
+
+export interface HybridTelemetry {
+  total_turns: number;
+  remote_sunburst_turns: number;
+  local_ml_turns: number;
+  luna_escalated_turns: number;
+  ml_offloaded_turns: number;
+  ml_offload_pct: number;
+  cumulative_cost_usd: number;
+  cumulative_cache_savings_usd: number;
+}
 
 export type CreativeIntent =
   | "new_scene"
@@ -225,21 +338,85 @@ export interface HybridComposeResponse {
 
 export interface HybridModelInfo {
   runtime: string;
+  provider_id: string;
   model: string;
   luna_model: string;
   base_url: string;
   api_key_configured: boolean;
+  key_source: ByokKeySource;
+  key_hint: string | null;
+  persisted: boolean;
+  persistence_available: boolean;
+  onboarding_ready: boolean;
   default_mode: HybridExecutionMode;
   default_luna_policy: LunaEscalationPolicy;
+  capabilities: ByokCapabilities;
+  verification: ByokVerificationState;
+  presets: ByokProviderPreset[];
   pricing: SunburstPricing;
+  telemetry: HybridTelemetry;
 }
 
 export interface HybridConfigUpdate {
+  provider_id?: string;
   api_key?: string;
   clear_api_key?: boolean;
+  persist_key?: boolean;
   base_url?: string;
+  model?: string;
+  luna_model?: string;
   default_mode?: HybridExecutionMode;
   default_luna_policy?: LunaEscalationPolicy;
+}
+
+export interface HybridVerifyRequest {
+  provider_id?: string;
+  api_key?: string;
+  base_url?: string;
+  model?: string;
+  luna_model?: string;
+}
+
+export interface ByokChannelInfo {
+  channel: ByokChannel;
+  api_base_path: string;
+  page_route: string;
+  provider_id: string;
+  model: string;
+  base_url: string;
+  api_key_configured: boolean;
+  key_source: ByokKeySource;
+  key_hint: string | null;
+  persisted: boolean;
+  persistence_available: boolean;
+  route?: ByokRouteDescriptor;
+  health?: ByokProviderHealth;
+  verification: ByokVerificationState;
+  presets: ByokProviderPreset[];
+  pricing: SunburstPricing | null;
+  telemetry: HybridTelemetry;
+}
+
+export interface ByokOverview {
+  image: ByokChannelInfo;
+  text: ByokChannelInfo;
+  capabilities: ByokCapabilities;
+}
+
+export interface ByokChannelConfigUpdate {
+  provider_id?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  persist_key?: boolean;
+  base_url?: string;
+  model?: string;
+}
+
+export interface ByokChannelVerifyRequest {
+  provider_id?: string;
+  api_key?: string;
+  base_url?: string;
+  model?: string;
 }
 
 export interface WeightIndexStats {
@@ -301,4 +478,84 @@ export function computeFeatureBars(breakdown: ScoreBreakdown): Array<{
     ...e,
     pct: Math.min(100, Math.round((e.value / maxVal) * 100)),
   }));
+}
+
+export function formatByokKeySource(source: ByokKeySource): string {
+  switch (source) {
+    case "vault":
+      return "Encrypted local vault";
+    case "memory":
+      return "Session memory only";
+    case "environment":
+      return "Environment variable";
+    default:
+      return "Not connected";
+  }
+}
+
+export function formatByokStatusSummary(
+  apiKeyConfigured: boolean,
+  status?: ByokVerificationStatus,
+): { label: string; tone: "success" | "accent" | "danger" | "neutral" } {
+  if (!apiKeyConfigured) {
+    return { label: "Local ML only", tone: "neutral" };
+  }
+  switch (status) {
+    case "verified":
+      return { label: "Connected · Verified", tone: "success" };
+    case "invalid_key":
+      return { label: "Key rejected", tone: "danger" };
+    case "unreachable":
+    case "error":
+      return { label: "Endpoint unreachable", tone: "danger" };
+    default:
+      return { label: "Connected · Unverified", tone: "accent" };
+  }
+}
+
+export function validateByokKeyDraft(
+  draft: string,
+  prefixHint: string | null,
+): { level: "ok" | "warning" | "error"; message: string } | null {
+  const trimmed = draft.trim();
+  if (!trimmed) return null;
+  if (/\s/.test(trimmed)) {
+    return {
+      level: "error",
+      message: "API keys cannot contain spaces or line breaks.",
+    };
+  }
+  if (trimmed.length < 8) {
+    return {
+      level: "error",
+      message: "This key looks too short. Paste the full secret key from your provider.",
+    };
+  }
+  if (prefixHint && !trimmed.startsWith(prefixHint)) {
+    return {
+      level: "warning",
+      message: `Keys for this provider typically start with "${prefixHint}". Double-check before saving.`,
+    };
+  }
+  return {
+    level: "ok",
+    message: "Format looks valid. Use Test connection to verify live access.",
+  };
+}
+
+export function getByokChannelSchema(channel: ByokChannel): {
+  channel: ByokChannel;
+  apiBasePath: string;
+  configPath: string;
+  verifyPath: string;
+  pageRoute: string;
+} {
+  const apiBasePath = `/api/micro/byok/${channel}`;
+  return {
+    channel,
+    apiBasePath,
+    configPath: `${apiBasePath}/config`,
+    verifyPath: `${apiBasePath}/verify`,
+    pageRoute: `/settings/byok/${channel}`,
+  };
 }

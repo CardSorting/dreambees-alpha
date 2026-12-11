@@ -948,3 +948,1065 @@ async fn hybrid_sessions_persist_rename_revert_and_enforce_luna_offload_gate() {
     assert_eq!(reverted["turns"].as_array().unwrap().len(), 1);
     assert_eq!(reverted["turns"][0]["turn_id"], turn1_id);
 }
+
+#[tokio::test]
+async fn byok_config_validation_vault_persistence_and_live_verification_endpoint() {
+    use axum::{http::HeaderMap, routing::get, Json, Router};
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // 1. Spin up a local mock OpenAI-compatible `/v1/models` server on an ephemeral port.
+    let valid_secret = "sk-proj-dreambees-byok-verify-9988";
+    let expected_auth = format!("Bearer {valid_secret}");
+    let mock_router = Router::new().route(
+        "/v1/models",
+        get({
+            let expected_auth = expected_auth.clone();
+            move |headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == expected_auth {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "object": "list",
+                            "data": [
+                                { "id": "gpt-image-2.6-sunburst" },
+                                { "id": "gpt-6-luna" }
+                            ]
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "error": { "message": "Incorrect API key provided" }
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+    let mock_base_url = format!("http://{addr}/v1");
+
+    // 2. Boot a disk-backed store so AES-256-GCM BYOK vault persistence is active.
+    let tmp = TempDir::new().expect("tempdir");
+    let store = build_store_service(Some(tmp.path())).expect("disk store");
+    let app = build_router(store);
+
+    // 3. Reject malformed URL and whitespace-containing API keys cleanly with HTTP 400.
+    let bad_url_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "base_url": "ftp://invalid" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_url_resp.status(), StatusCode::BAD_REQUEST);
+
+    let bad_key_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "api_key": "sk-bad key with spaces" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_key_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Save valid BYOK config with encrypted vault persistence + custom routing defaults.
+    let save_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "custom",
+                        "api_key": valid_secret,
+                        "persist_key": true,
+                        "base_url": mock_base_url,
+                        "model": "gpt-image-2.6-sunburst",
+                        "luna_model": "gpt-6-luna",
+                        "default_mode": "sunburst",
+                        "default_luna_policy": "always"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_resp.status(), StatusCode::OK);
+    let saved = resp_json(save_resp).await;
+    assert_eq!(saved["api_key_configured"], true);
+    assert_eq!(saved["key_source"], "vault");
+    assert_eq!(saved["persisted"], true);
+    assert_eq!(saved["persistence_available"], true);
+    assert_eq!(saved["key_hint"], "sk-pr••••9988");
+    assert_eq!(saved["default_mode"], "sunburst");
+    assert_eq!(saved["default_luna_policy"], "always");
+    assert!(saved["presets"].as_array().unwrap().len() >= 3);
+
+    // 5. Dry-run verify with a wrong candidate key returns `invalid_key` without mutating saved state.
+    let bad_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "api_key": "sk-proj-wrong-candidate-0000",
+                        "base_url": mock_base_url
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_verify_resp.status(), StatusCode::OK);
+    let bad_verify = resp_json(bad_verify_resp).await;
+    assert_eq!(bad_verify["status"], "invalid_key");
+    assert_eq!(bad_verify["http_status"], 401);
+
+    // 6. Verify saved credentials against the mock endpoint -> `verified` + model catalog check.
+    let ok_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_verify_resp.status(), StatusCode::OK);
+    let ok_verify = resp_json(ok_verify_resp).await;
+    assert_eq!(ok_verify["status"], "verified");
+    assert_eq!(ok_verify["http_status"], 200);
+    assert_eq!(ok_verify["models_count"], 2);
+    assert_eq!(ok_verify["image_model_found"], true);
+    assert_eq!(ok_verify["luna_model_found"], true);
+
+    // Cached verification status should now appear on GET /api/micro/hybrid/model.
+    let info_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/hybrid/model")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let info_json = resp_json(info_resp).await;
+    assert_eq!(info_json["verification"]["status"], "verified");
+    assert_eq!(info_json["capabilities"]["image_generation_ready"], true);
+
+    drop(app);
+
+    // 7. Reboot StoreService from the same TempDir and verify encrypted vault restores BYOK state.
+    let rebooted_store = build_store_service(Some(tmp.path())).expect("rebooted disk store");
+    let rebooted_app = build_router(rebooted_store);
+    let reboot_info_resp = rebooted_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/hybrid/model")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reboot_info_resp.status(), StatusCode::OK);
+    let reboot_info = resp_json(reboot_info_resp).await;
+    assert_eq!(reboot_info["api_key_configured"], true);
+    assert_eq!(reboot_info["key_source"], "vault");
+    assert_eq!(reboot_info["key_hint"], "sk-pr••••9988");
+    assert_eq!(reboot_info["base_url"], mock_base_url);
+    assert_eq!(reboot_info["default_mode"], "sunburst");
+    assert_eq!(reboot_info["default_luna_policy"], "always");
+
+    // 8. Clear API key -> resets cleanly to local-only state.
+    let clear_resp = rebooted_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/hybrid/config")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "clear_api_key": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+    let cleared = resp_json(clear_resp).await;
+    assert_eq!(cleared["api_key_configured"], false);
+    assert_eq!(cleared["key_source"], "none");
+    assert!(cleared["key_hint"].is_null());
+    assert_eq!(cleared["default_mode"], "hybrid");
+    assert_eq!(cleared["default_luna_policy"], "auto");
+
+    mock_handle.abort();
+}
+
+#[tokio::test]
+async fn byok_separate_image_and_text_url_schemas_are_isolated_and_persist() {
+    use axum::{http::HeaderMap, routing::get, Json, Router};
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn spawn_mock_models_server(
+        expected_secret: &str,
+        model_id: &str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let expected_auth = format!("Bearer {expected_secret}");
+        let model_owned = model_id.to_string();
+        let router = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let expected_auth = expected_auth.clone();
+                let model_owned = model_owned.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == expected_auth {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "data": [{ "id": model_owned }] })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "message": "Invalid key" } })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    let image_secret = "sk-proj-image-only-secret-1111";
+    let text_secret = "sk-or-v1-text-only-secret-2222";
+    let (img_url, img_handle) =
+        spawn_mock_models_server(image_secret, "gpt-image-2.6-sunburst").await;
+    let (txt_url, txt_handle) = spawn_mock_models_server(text_secret, "openai/gpt-6-luna").await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = build_store_service(Some(tmp.path())).expect("disk store");
+    let app = build_router(store);
+
+    // 1. Configure ONLY the image BYOK channel via /api/micro/byok/image/config
+    let img_cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/image/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "openai",
+                        "api_key": image_secret,
+                        "persist_key": true,
+                        "base_url": img_url,
+                        "model": "gpt-image-2.6-sunburst"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_cfg_resp.status(), StatusCode::OK);
+    let img_cfg = resp_json(img_cfg_resp).await;
+    assert_eq!(img_cfg["channel"], "image");
+    assert_eq!(img_cfg["api_base_path"], "/api/micro/byok/image");
+    assert_eq!(img_cfg["page_route"], "/settings/byok/image");
+    assert_eq!(img_cfg["api_key_configured"], true);
+    assert_eq!(img_cfg["key_hint"], "sk-pr••••1111");
+
+    // 2. Text BYOK channel must remain completely unaffected and unconfigured
+    let txt_before_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok/text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(txt_before_resp.status(), StatusCode::OK);
+    let txt_before = resp_json(txt_before_resp).await;
+    assert_eq!(txt_before["channel"], "text");
+    assert_eq!(txt_before["api_base_path"], "/api/micro/byok/text");
+    assert_eq!(txt_before["page_route"], "/settings/byok/text");
+    assert_eq!(txt_before["api_key_configured"], false);
+
+    // 3. Configure the text BYOK channel independently via /api/micro/byok/text/config
+    let txt_cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/text/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "openrouter",
+                        "api_key": text_secret,
+                        "persist_key": true,
+                        "base_url": txt_url,
+                        "model": "openai/gpt-6-luna"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(txt_cfg_resp.status(), StatusCode::OK);
+    let txt_cfg = resp_json(txt_cfg_resp).await;
+    assert_eq!(txt_cfg["api_key_configured"], true);
+    assert_eq!(txt_cfg["key_hint"], "sk-or••••2222");
+    assert_eq!(txt_cfg["model"], "openai/gpt-6-luna");
+
+    // 4. Independently verify both channels against their own mock servers
+    let img_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/image/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let img_verify = resp_json(img_verify_resp).await;
+    assert_eq!(img_verify["status"], "verified");
+    assert_eq!(img_verify["model_found"], true);
+
+    let txt_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/text/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let txt_verify = resp_json(txt_verify_resp).await;
+    assert_eq!(txt_verify["status"], "verified");
+    assert_eq!(txt_verify["model_found"], true);
+
+    // 5. Combined overview reports both channels & distinct URL schemas
+    let overview_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overview_resp.status(), StatusCode::OK);
+    let overview = resp_json(overview_resp).await;
+    assert_eq!(overview["image"]["base_url"], img_url);
+    assert_eq!(overview["text"]["base_url"], txt_url);
+    assert_eq!(overview["capabilities"]["image_generation_ready"], true);
+    assert_eq!(overview["capabilities"]["luna_director_ready"], true);
+
+    drop(app);
+
+    // 6. Reboot from disk and confirm both channels restore independently, then clear ONLY text
+    let rebooted = build_router(build_store_service(Some(tmp.path())).expect("rebooted store"));
+    let clear_txt_resp = rebooted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/text/config")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "clear_api_key": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cleared_txt = resp_json(clear_txt_resp).await;
+    assert_eq!(cleared_txt["api_key_configured"], false);
+
+    let img_after_resp = rebooted
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok/image")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let img_after = resp_json(img_after_resp).await;
+    assert_eq!(img_after["api_key_configured"], true);
+    assert_eq!(img_after["key_hint"], "sk-pr••••1111");
+
+    img_handle.abort();
+    txt_handle.abort();
+}
+
+#[tokio::test]
+async fn byok_provider_factory_and_router_dispatch_native_protocols_end_to_end() {
+    use axum::{http::HeaderMap, routing::get, Json, Router};
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // 1. Mock Anthropic server validating `x-api-key` + `anthropic-version` headers.
+    let anthropic_secret = "sk-ant-api03-test-router-1234";
+    let anthropic_router = Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| async move {
+            let key = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let version = headers
+                .get("anthropic-version")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if key == anthropic_secret && version == "2023-06-01" {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "data": [{ "id": "claude-sonnet-5-5" }] })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": { "message": "Missing Anthropic auth headers" } })),
+                )
+            }
+        }),
+    );
+    let ant_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ant_addr = ant_listener.local_addr().unwrap();
+    let ant_handle = tokio::spawn(async move {
+        let _ = axum::serve(ant_listener, anthropic_router).await;
+    });
+    let ant_base_url = format!("http://{ant_addr}/v1");
+
+    // 2. Mock Black Forest Labs (FLUX) server validating `x-key` header.
+    let bfl_secret = "bfl_test_flux_secret_5678";
+    let bfl_router = Router::new().route(
+        "/v1/get_result",
+        get(move |headers: HeaderMap| async move {
+            let key = headers
+                .get("x-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if key == bfl_secret {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "status": "Task not found" })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "detail": "Invalid x-key" })),
+                )
+            }
+        }),
+    );
+    let bfl_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bfl_addr = bfl_listener.local_addr().unwrap();
+    let bfl_handle = tokio::spawn(async move {
+        let _ = axum::serve(bfl_listener, bfl_router).await;
+    });
+    let bfl_base_url = format!("http://{bfl_addr}/v1");
+
+    // 3. Mock fal.ai server validating `Authorization: Key <secret>`.
+    let fal_secret = "fal_key_id:fal_key_secret";
+    let fal_router = Router::new().route(
+        "/fal-ai/flux-2-pro",
+        get(move |headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Key {fal_secret}") {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    Json(json!({ "detail": "POST required" })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "detail": "Invalid fal Key auth" })),
+                )
+            }
+        }),
+    );
+    let fal_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fal_addr = fal_listener.local_addr().unwrap();
+    let fal_handle = tokio::spawn(async move {
+        let _ = axum::serve(fal_listener, fal_router).await;
+    });
+    let fal_base_url = format!("http://{fal_addr}");
+
+    let store = build_store_service(None).expect("in-memory store");
+    let app = build_router(store);
+
+    // 4. Verify provider factory catalog endpoints
+    let catalog_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog_resp.status(), StatusCode::OK);
+    let catalog = resp_json(catalog_resp).await;
+    let providers = catalog["providers"].as_array().unwrap();
+    assert!(providers.len() >= 10);
+    assert!(providers.iter().any(|p| p["id"] == "anthropic"));
+    assert!(providers.iter().any(|p| p["id"] == "bfl"));
+    assert!(providers.iter().any(|p| p["id"] == "fal"));
+    assert!(providers.iter().any(|p| p["id"] == "groq"));
+    assert!(providers.iter().any(|p| p["id"] == "xai"));
+
+    // 5. Configure & verify Anthropic on Text BYOK channel
+    let ant_cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/text/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "anthropic",
+                        "api_key": anthropic_secret,
+                        "base_url": ant_base_url,
+                        "model": "claude-sonnet-5-5"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ant_cfg_resp.status(), StatusCode::OK);
+    let ant_cfg = resp_json(ant_cfg_resp).await;
+    assert_eq!(ant_cfg["route"]["wire_protocol"], "anthropic_messages");
+    assert_eq!(ant_cfg["route"]["auth_scheme"], "anthropic_api_key");
+
+    let ant_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/text/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ant_verify = resp_json(ant_verify_resp).await;
+    assert_eq!(ant_verify["status"], "verified");
+    assert_eq!(ant_verify["model_found"], true);
+
+    // 6. Configure & verify BFL FLUX (`x-key`) on Image BYOK channel
+    let bfl_cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/image/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "bfl",
+                        "api_key": bfl_secret,
+                        "base_url": bfl_base_url,
+                        "model": "flux-3.1-image"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bfl_cfg_resp.status(), StatusCode::OK);
+    let bfl_cfg = resp_json(bfl_cfg_resp).await;
+    assert_eq!(bfl_cfg["route"]["wire_protocol"], "bfl_flux");
+    assert_eq!(bfl_cfg["route"]["auth_scheme"], "bfl_x_key");
+
+    let bfl_verify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/image/verify")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bfl_verify = resp_json(bfl_verify_resp).await;
+    assert_eq!(bfl_verify["status"], "verified");
+
+    // 7. Dry-run verify fal.ai (`Authorization: Key ...`) candidate on Image BYOK channel
+    let fal_verify_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/image/verify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "provider_id": "fal",
+                        "api_key": fal_secret,
+                        "base_url": fal_base_url,
+                        "model": "fal-ai/flux-2-pro"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let fal_verify = resp_json(fal_verify_resp).await;
+    assert_eq!(fal_verify["status"], "verified");
+
+    ant_handle.abort();
+    bfl_handle.abort();
+    fal_handle.abort();
+}
+
+#[tokio::test]
+async fn byok_round2_native_providers_and_router_circuit_breaker_endpoints() {
+    use axum::{http::HeaderMap, routing::get, Json, Router};
+
+    async fn resp_json(resp: axum::response::Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // 1. Mock Replicate `/v1/account` validating Bearer r8_ token
+    let rep_secret = "r8_dreambees_replicate_test_001";
+    let rep_router = Router::new().route(
+        "/v1/account",
+        get(move |headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Bearer {rep_secret}") {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "type": "user", "username": "dreambees_studio" })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "detail": "Invalid Replicate token" })),
+                )
+            }
+        }),
+    );
+    let rep_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rep_addr = rep_listener.local_addr().unwrap();
+    let rep_handle = tokio::spawn(async move {
+        let _ = axum::serve(rep_listener, rep_router).await;
+    });
+    let rep_base_url = format!("http://{rep_addr}/v1");
+
+    // 2. Mock Ideogram `/v1/ideogram-v3/generate` validating native `Api-Key` header
+    let ideo_secret = "ideo_native_api_key_999";
+    let ideo_router = Router::new().route(
+        "/v1/ideogram-v3/generate",
+        get(move |headers: HeaderMap| async move {
+            let key = headers
+                .get("api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if key == ideo_secret {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    Json(json!({ "message": "Use POST to generate" })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "message": "Invalid Api-Key" })),
+                )
+            }
+        }),
+    );
+    let ideo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ideo_addr = ideo_listener.local_addr().unwrap();
+    let ideo_handle = tokio::spawn(async move {
+        let _ = axum::serve(ideo_listener, ideo_router).await;
+    });
+    let ideo_base_url = format!("http://{ideo_addr}");
+
+    // 3. Mock Stability AI `/v1/user/account` validating Bearer token
+    let stab_secret = "sk-stability-test-777";
+    let stab_router = Router::new().route(
+        "/v1/user/account",
+        get(move |headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Bearer {stab_secret}") {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": "user_stab_1", "email": "studio@dreambees.local" })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "message": "Invalid Stability key" })),
+                )
+            }
+        }),
+    );
+    let stab_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stab_addr = stab_listener.local_addr().unwrap();
+    let stab_handle = tokio::spawn(async move {
+        let _ = axum::serve(stab_listener, stab_router).await;
+    });
+    let stab_base_url = format!("http://{stab_addr}");
+
+    // 4. Mock DeepSeek `/v1/models` returning `deepseek-flash`
+    let ds_secret = "sk-deepseek-test-4242";
+    let ds_router = Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth == format!("Bearer {ds_secret}") {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": [
+                            { "id": "deepseek-flash" },
+                            { "id": "deepseek-v4-pro" }
+                        ]
+                    })),
+                )
+            } else {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": { "message": "Invalid DeepSeek key" } })),
+                )
+            }
+        }),
+    );
+    let ds_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ds_addr = ds_listener.local_addr().unwrap();
+    let ds_handle = tokio::spawn(async move {
+        let _ = axum::serve(ds_listener, ds_router).await;
+    });
+    let ds_base_url = format!("http://{ds_addr}/v1");
+
+    let store = build_store_service(None).expect("in-memory store");
+    let app = build_router(store);
+
+    // Verify expanded 20-provider catalog
+    let catalog_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/micro/byok/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let catalog = resp_json(catalog_resp).await;
+    let providers = catalog["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 20);
+    for expected in [
+        "replicate",
+        "ideogram",
+        "stability",
+        "deepseek",
+        "mistral",
+        "cohere",
+        "cerebras",
+        "fireworks",
+    ] {
+        assert!(
+            providers.iter().any(|p| p["id"] == expected),
+            "missing registered provider {expected}"
+        );
+    }
+
+    // Verify Replicate native account probe
+    let rep_verify = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/micro/byok/image/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider_id": "replicate",
+                            "api_key": rep_secret,
+                            "base_url": rep_base_url,
+                            "model": "black-forest-labs/flux-2-pro"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rep_verify["status"], "verified");
+    assert!(rep_verify["message"]
+        .as_str()
+        .unwrap()
+        .contains("@dreambees_studio"));
+
+    // Verify Ideogram native `Api-Key` probe + route metadata
+    let ideo_cfg = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/micro/byok/image/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider_id": "ideogram",
+                            "api_key": ideo_secret,
+                            "base_url": ideo_base_url,
+                            "model": "ideogram-v3-quality"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ideo_cfg["route"]["wire_protocol"], "ideogram_v3");
+    assert_eq!(ideo_cfg["route"]["auth_scheme"], "ideogram_api_key");
+    assert_eq!(ideo_cfg["health"]["circuit_state"], "closed");
+
+    let ideo_verify = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/micro/byok/image/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ideo_verify["status"], "verified");
+
+    // Verify Stability AI native `/v1/user/account` probe
+    let stab_verify = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/micro/byok/image/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider_id": "stability",
+                            "api_key": stab_secret,
+                            "base_url": stab_base_url,
+                            "model": "stable-image-ultra"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(stab_verify["status"], "verified");
+
+    // Verify DeepSeek V4 text provider probe
+    let ds_verify = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/micro/byok/text/verify")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "provider_id": "deepseek",
+                            "api_key": ds_secret,
+                            "base_url": ds_base_url,
+                            "model": "deepseek-flash"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(ds_verify["status"], "verified");
+    assert_eq!(ds_verify["model_found"], true);
+
+    // Trip circuit breaker on DeepSeek with 3 invalid-key probes and inspect via `/api/micro/byok/router/health`
+    for _ in 0..3 {
+        let failed = resp_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/micro/byok/text/verify")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "provider_id": "deepseek",
+                                "api_key": "sk-wrong-deepseek-key",
+                                "base_url": ds_base_url,
+                                "model": "deepseek-flash"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(failed["status"], "invalid_key");
+    }
+
+    let health_before = resp_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/micro/byok/router/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let ds_health = health_before["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider_id"] == "deepseek")
+        .expect("deepseek health entry");
+    assert_eq!(ds_health["circuit_state"], "open");
+    assert_eq!(ds_health["consecutive_failures"], 3);
+
+    // Reset circuit breaker via POST /api/micro/byok/router/reset
+    let health_after = resp_json(
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/micro/byok/router/reset")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "provider_id": "deepseek" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let ds_health_reset = health_after["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider_id"] == "deepseek")
+        .expect("deepseek health entry after reset");
+    assert_eq!(ds_health_reset["circuit_state"], "closed");
+    assert_eq!(ds_health_reset["consecutive_failures"], 0);
+
+    rep_handle.abort();
+    ideo_handle.abort();
+    stab_handle.abort();
+    ds_handle.abort();
+}

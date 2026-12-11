@@ -7,8 +7,9 @@ pub mod store_service;
 
 pub use capability_adapter::AlphaCapabilityAdapter;
 pub use lookup::{
+    ByokChannelConfigUpdate, ByokChannelInfo, ByokChannelVerifyRequest, ByokOverview,
     GalxLookupKernel, HybridComposeRequest, HybridComposeResponse, HybridConfigUpdate,
-    HybridModelInfo, HybridTelemetry, PseudoInferenceEngine, PseudoInferenceRequest,
-    PseudoInferenceResponse, WeightEngineStatus,
+    HybridModelInfo, HybridTelemetry, HybridVerifyRequest, PseudoInferenceEngine,
+    PseudoInferenceRequest, PseudoInferenceResponse, WeightEngineStatus,
 };
 pub use store_service::StoreService;

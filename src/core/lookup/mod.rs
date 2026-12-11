@@ -9,7 +9,8 @@ pub mod sharded_backup;
 
 pub use kernel::GalxLookupKernel;
 pub use pseudo_inference::{
+    ByokChannelConfigUpdate, ByokChannelInfo, ByokChannelVerifyRequest, ByokOverview,
     HybridComposeRequest, HybridComposeResponse, HybridConfigUpdate, HybridModelInfo,
-    HybridTelemetry, PseudoInferenceEngine, PseudoInferenceRequest, PseudoInferenceResponse,
-    WeightEngineStatus,
+    HybridTelemetry, HybridVerifyRequest, PseudoInferenceEngine, PseudoInferenceRequest,
+    PseudoInferenceResponse, WeightEngineStatus,
 };

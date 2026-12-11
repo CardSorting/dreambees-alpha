@@ -15,29 +15,35 @@ use crate::core::capability_adapter::epoch_cache::EpochBoundedLru;
 use crate::core::capability_adapter::AlphaCapabilityAdapter;
 use crate::core::lookup::kernel::GalxLookupKernel;
 use crate::domain::{
-    build_composition_plan, calculate_sunburst_cost, compute_composition_diff,
-    estimate_sunburst_image_input_tokens, estimate_sunburst_image_output_tokens,
-    evaluate_luna_escalation, infer_spatial_target_zone, merge_luna_advice_into_layers,
-    parse_chat_directives, region_aware_learned_maxsim, verify_pixel_caption_alignment,
-    AciComparativeEvalReport, AciDiscoveryEngine, AciDiscoveryQuery, AciDiscoveryResult,
-    AciRetrievalEvaluator, ComposedRetrievalEngine, ComposedRetrievalRequest,
-    ComposedRetrievalResult, CompositionLayerPatch, CorpusSemanticAccelerator,
-    CrossModalSpaceContract, FabricError, HybridExecutionMode, IAlphaCapabilityAdapter,
-    InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch, LunaEscalationPolicy,
-    MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder, PixelVisualEvidence,
-    RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame, ScoreBreakdown,
-    SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing, SunburstQuality,
-    VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord, WeightIndexBuilder,
-    WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate, WeightedQueryParams,
-    Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
+    build_composition_plan, builtin_byok_presets, builtin_byok_presets_for_channel,
+    calculate_sunburst_cost, compute_composition_diff, estimate_sunburst_image_input_tokens,
+    estimate_sunburst_image_output_tokens, evaluate_luna_escalation, infer_provider_id_from_url,
+    infer_provider_id_from_url_for_channel, infer_spatial_target_zone,
+    merge_luna_advice_into_layers, normalize_byok_provider_id, parse_chat_directives,
+    region_aware_learned_maxsim, validate_byok_api_key, validate_byok_base_url,
+    validate_byok_model_id, verify_pixel_caption_alignment, AciComparativeEvalReport,
+    AciDiscoveryEngine, AciDiscoveryQuery, AciDiscoveryResult, AciRetrievalEvaluator,
+    ByokCapabilities, ByokChannel, ByokKeySource, ByokProviderHealth, ByokProviderPreset,
+    ByokRouteDescriptor, ByokVerificationState, ByokVerificationStatus, ComposedRetrievalEngine,
+    ComposedRetrievalRequest, ComposedRetrievalResult, CompositionLayerPatch,
+    CorpusSemanticAccelerator, CrossModalSpaceContract, FabricError, HybridExecutionMode,
+    IAlphaCapabilityAdapter, InvertedWeightIndex, LearnedRegionEmbedding, LearnedRegionMatch,
+    LunaEscalationPolicy, MoodCollectionItem, PixelCaptionAlignment, PixelVisualEncoder,
+    PixelVisualEvidence, RelevanceFeedbackEntry, RelevanceFeedbackKind, RgbImageFrame,
+    ScoreBreakdown, SimilarImagesResult, SpatialTargetZone, StyleCollectionItem, SunburstPricing,
+    SunburstQuality, VisionBackbone, VisualUnderstandingExtractor, VisualUnderstandingRecord,
+    WeightIndexBuilder, WeightIndexStats, WeightModelConfig, WeightedInferenceCandidate,
+    WeightedQueryParams, Zenith2AblationReport, Zenith3HardEvalReport, Zenith4AuditReport,
 };
 use crate::infrastructure::{
-    build_weights_from_r2_shards, load_cached_weights, save_cached_weights, weight_cache_path,
-    CrossModalBackboneStatus, LunaClient, LunaConsultRequest, MicroInferenceTurn,
-    MicroRuntimeBridge, MicroSession, MicroSessionSummary, PretrainedImageEncoding,
-    PretrainedVisionClient, SunburstClient, SunburstClientConfig, SunburstGenerateRequest,
-    VisionBackboneStatus,
+    build_weights_from_r2_shards, load_byok_vault, load_cached_weights, save_byok_vault,
+    save_cached_weights, weight_cache_path, ByokProviderRouter, CrossModalBackboneStatus,
+    LunaClient, LunaConsultRequest, MicroInferenceTurn, MicroRuntimeBridge, MicroSession,
+    MicroSessionSummary, PersistedByokChannel, PersistedByokConfig, PretrainedImageEncoding,
+    PretrainedVisionClient, RegisteredProviderSummary, SunburstClient, SunburstClientConfig,
+    SunburstGenerateRequest, VisionBackboneStatus,
 };
+use crate::plumbing::crypto::mask_api_key_hint;
 use crate::plumbing::sync::SharedState;
 
 /// Request payload for `POST /api/micro/infer`.
@@ -135,28 +141,105 @@ pub struct HybridTelemetry {
     pub cumulative_cache_savings_usd: f64,
 }
 
-/// Public model card, pricing table, and configuration status (`GET /api/micro/hybrid/model`).
+/// Public model card, pricing table, BYOK readiness, and configuration status (`GET /api/micro/hybrid/model`).
 #[derive(Debug, Clone, Serialize)]
 pub struct HybridModelInfo {
     pub runtime: String,
+    pub provider_id: String,
     pub model: String,
     pub luna_model: String,
     pub base_url: String,
     pub api_key_configured: bool,
+    pub key_source: ByokKeySource,
+    pub key_hint: Option<String>,
+    pub persisted: bool,
+    pub persistence_available: bool,
+    pub onboarding_ready: bool,
     pub default_mode: HybridExecutionMode,
     pub default_luna_policy: LunaEscalationPolicy,
+    pub capabilities: ByokCapabilities,
+    pub verification: ByokVerificationState,
+    pub presets: Vec<ByokProviderPreset>,
     pub pricing: SunburstPricing,
     pub telemetry: HybridTelemetry,
 }
 
 /// Runtime config update payload (`POST /api/micro/hybrid/config`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct HybridConfigUpdate {
+    pub provider_id: Option<String>,
     pub api_key: Option<String>,
     pub clear_api_key: Option<bool>,
+    pub persist_key: Option<bool>,
     pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub luna_model: Option<String>,
     pub default_mode: Option<HybridExecutionMode>,
     pub default_luna_policy: Option<LunaEscalationPolicy>,
+}
+
+/// Connection verification payload (`POST /api/micro/hybrid/verify`).
+/// Optional fields override the currently saved config for a pre-save dry-run probe.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct HybridVerifyRequest {
+    pub provider_id: Option<String>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub luna_model: Option<String>,
+}
+
+/// Public status, presets, and verification info for a single BYOK channel
+/// (`GET /api/micro/byok/image` or `GET /api/micro/byok/text`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ByokChannelInfo {
+    pub channel: ByokChannel,
+    pub api_base_path: String,
+    pub page_route: String,
+    pub provider_id: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key_configured: bool,
+    pub key_source: ByokKeySource,
+    pub key_hint: Option<String>,
+    pub persisted: bool,
+    pub persistence_available: bool,
+    pub route: ByokRouteDescriptor,
+    pub health: ByokProviderHealth,
+    pub verification: ByokVerificationState,
+    pub presets: Vec<ByokProviderPreset>,
+    pub pricing: Option<SunburstPricing>,
+    pub telemetry: HybridTelemetry,
+}
+
+/// Combined BYOK overview across both independent channels (`GET /api/micro/byok`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ByokOverview {
+    pub image: ByokChannelInfo,
+    pub text: ByokChannelInfo,
+    pub capabilities: ByokCapabilities,
+}
+
+/// Scoped runtime config update payload for a single BYOK channel
+/// (`POST /api/micro/byok/image/config` or `POST /api/micro/byok/text/config`).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ByokChannelConfigUpdate {
+    pub provider_id: Option<String>,
+    pub api_key: Option<String>,
+    pub clear_api_key: Option<bool>,
+    pub persist_key: Option<bool>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Scoped connection probe payload for a single BYOK channel
+/// (`POST /api/micro/byok/image/verify` or `POST /api/micro/byok/text/verify`).
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ByokChannelVerifyRequest {
+    pub provider_id: Option<String>,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Indexed image entry stored in the operational SigLIP 2 shared image-text space.
@@ -208,10 +291,12 @@ pub struct PseudoInferenceEngine {
     capability: Arc<AlphaCapabilityAdapter>,
     data_dir: Option<PathBuf>,
     progress: SharedState<BuildProgress>,
-    sunburst_client: SunburstClient,
-    luna_client: LunaClient,
+    provider_router: ByokProviderRouter,
     vision_client: PretrainedVisionClient,
     sunburst_config: SharedState<SunburstClientConfig>,
+    text_byok_config: SharedState<SunburstClientConfig>,
+    byok_verification: SharedState<ByokVerificationState>,
+    text_byok_verification: SharedState<ByokVerificationState>,
     default_hybrid_mode: SharedState<HybridExecutionMode>,
     default_luna_policy: SharedState<LunaEscalationPolicy>,
     hybrid_telemetry: SharedState<HybridTelemetry>,
@@ -227,6 +312,59 @@ impl PseudoInferenceEngine {
     /// - Else builds weights eagerly from `D1Ledger` (ideal for `--in-memory` and tests).
     pub fn new(kernel: GalxLookupKernel, data_dir: Option<PathBuf>) -> Self {
         let capability = kernel.capability().clone();
+        let mut initial_image_cfg = SunburstClientConfig::default_for_channel(ByokChannel::Image);
+        let mut initial_text_cfg = SunburstClientConfig::default_for_channel(ByokChannel::Text);
+        let mut initial_mode = HybridExecutionMode::Hybrid;
+        let mut initial_luna_policy = LunaEscalationPolicy::Auto;
+
+        if let Some(ref dir) = data_dir {
+            if let Ok(Some(vault)) = load_byok_vault(dir) {
+                if !vault.image.provider_id.trim().is_empty() {
+                    initial_image_cfg.provider_id =
+                        normalize_byok_provider_id(&vault.image.provider_id);
+                }
+                if !vault.image.base_url.trim().is_empty() {
+                    initial_image_cfg.base_url = vault
+                        .image
+                        .base_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
+                }
+                if !vault.image.model.trim().is_empty() {
+                    initial_image_cfg.model = vault.image.model.trim().to_string();
+                }
+                if let Some(secret) = vault.image.api_key {
+                    initial_image_cfg.api_key = Some(secret);
+                    initial_image_cfg.key_source = ByokKeySource::Vault;
+                    initial_image_cfg.persisted = true;
+                }
+
+                if !vault.text.provider_id.trim().is_empty() {
+                    initial_text_cfg.provider_id =
+                        normalize_byok_provider_id(&vault.text.provider_id);
+                }
+                if !vault.text.base_url.trim().is_empty() {
+                    initial_text_cfg.base_url =
+                        vault.text.base_url.trim().trim_end_matches('/').to_string();
+                }
+                if !vault.text.model.trim().is_empty() {
+                    let m = vault.text.model.trim().to_string();
+                    initial_text_cfg.model = m.clone();
+                    initial_text_cfg.luna_model = m.clone();
+                    initial_image_cfg.luna_model = m;
+                }
+                if let Some(secret) = vault.text.api_key {
+                    initial_text_cfg.api_key = Some(secret);
+                    initial_text_cfg.key_source = ByokKeySource::Vault;
+                    initial_text_cfg.persisted = true;
+                }
+
+                initial_mode = vault.default_mode;
+                initial_luna_policy = vault.default_luna_policy;
+            }
+        }
+
         let engine = Self {
             index: SharedState::new(Arc::new(InvertedWeightIndex::default())),
             semantic_accel: SharedState::new(Arc::new(CorpusSemanticAccelerator::default())),
@@ -238,12 +376,14 @@ impl PseudoInferenceEngine {
                 state: "initializing".to_string(),
                 ..Default::default()
             }),
-            sunburst_client: SunburstClient::new(),
-            luna_client: LunaClient::new(),
+            provider_router: ByokProviderRouter::new(),
             vision_client: PretrainedVisionClient::new(),
-            sunburst_config: SharedState::new(SunburstClientConfig::default()),
-            default_hybrid_mode: SharedState::new(HybridExecutionMode::Hybrid),
-            default_luna_policy: SharedState::new(LunaEscalationPolicy::Auto),
+            sunburst_config: SharedState::new(initial_image_cfg),
+            text_byok_config: SharedState::new(initial_text_cfg),
+            byok_verification: SharedState::new(ByokVerificationState::default()),
+            text_byok_verification: SharedState::new(ByokVerificationState::default()),
+            default_hybrid_mode: SharedState::new(initial_mode),
+            default_luna_policy: SharedState::new(initial_luna_policy),
             hybrid_telemetry: SharedState::new(HybridTelemetry::default()),
             luna_response_cache: Arc::new(EpochBoundedLru::new(128, 2 * 1024 * 1024)),
             feedback_log: SharedState::new(Vec::new()),
@@ -755,7 +895,7 @@ impl PseudoInferenceEngine {
 
     /// Reports the active vision backbone status and embedding space compatibility contract.
     pub fn aci_vision_status(&self) -> VisionBackboneStatus {
-        let cfg = self.sunburst_config.read().clone();
+        let cfg = self.text_byok_config.read().clone();
         self.vision_client.status(&cfg)
     }
 
@@ -1163,51 +1303,621 @@ impl PseudoInferenceEngine {
             .map_err(|_| FabricError::NotFound(format!("generated image '{filename}' not found")))
     }
 
-    /// Returns the `gpt-image-2.6-sunburst` + `gpt-6-luna` hybrid model card, exact rate card, and telemetry.
+    fn persist_byok_vault_snapshot(&self) -> Result<(), FabricError> {
+        let Some(ref dir) = self.data_dir else {
+            return Ok(());
+        };
+        let image_cfg = self.sunburst_config.read().clone();
+        let text_cfg = self.text_byok_config.read().clone();
+        let persisted_cfg = PersistedByokConfig {
+            image: PersistedByokChannel {
+                provider_id: image_cfg.provider_id,
+                base_url: image_cfg.base_url,
+                model: image_cfg.model,
+                api_key: if image_cfg.persisted {
+                    image_cfg.api_key
+                } else {
+                    None
+                },
+            },
+            text: PersistedByokChannel {
+                provider_id: text_cfg.provider_id,
+                base_url: text_cfg.base_url,
+                model: text_cfg.luna_model,
+                api_key: if text_cfg.persisted {
+                    text_cfg.api_key
+                } else {
+                    None
+                },
+            },
+            default_mode: *self.default_hybrid_mode.read(),
+            default_luna_policy: *self.default_luna_policy.read(),
+        };
+        save_byok_vault(dir, &persisted_cfg)
+    }
+
+    /// Returns the registered BYOK provider catalog from `ByokProviderFactory`
+    /// (`GET /api/micro/byok/providers`).
+    pub fn byok_provider_catalog(
+        &self,
+        channel: Option<ByokChannel>,
+    ) -> Vec<RegisteredProviderSummary> {
+        self.provider_router.catalog(channel)
+    }
+
+    /// Returns live health telemetry and circuit-breaker status for all registered BYOK providers.
+    pub fn byok_router_health(&self) -> Vec<ByokProviderHealth> {
+        self.provider_router.all_health_snapshots()
+    }
+
+    /// Resets circuit-breaker failure state for a specific provider (or all providers when `None`).
+    pub fn reset_byok_router_circuit(&self, provider_id: Option<&str>) -> Vec<ByokProviderHealth> {
+        self.provider_router.reset_circuit(provider_id);
+        self.provider_router.all_health_snapshots()
+    }
+
+    /// Returns scoped BYOK status, presets, verification, and telemetry for a single channel
+    /// (`GET /api/micro/byok/image` or `GET /api/micro/byok/text`).
+    pub fn byok_channel_info(&self, channel: ByokChannel) -> ByokChannelInfo {
+        let (cfg, verification, model, pricing) = match channel {
+            ByokChannel::Image => {
+                let c = self.sunburst_config.read().clone();
+                let v = self.byok_verification.read().clone();
+                let m = c.model.clone();
+                (c, v, m, Some(SunburstPricing::sunburst_v2_6()))
+            }
+            ByokChannel::Text => {
+                let c = self.text_byok_config.read().clone();
+                let v = self.text_byok_verification.read().clone();
+                let m = LunaClient::resolve_luna_model_for_config(&c);
+                (c, v, m, None)
+            }
+        };
+        let route = self.provider_router.describe_route(channel, &cfg);
+        let health = self.provider_router.health_snapshot(&route.provider_id);
+        let api_key_configured = cfg.api_key.is_some();
+        let key_hint = cfg.api_key.as_deref().map(mask_api_key_hint);
+        let telemetry = self.hybrid_telemetry.read().clone();
+
+        ByokChannelInfo {
+            channel,
+            api_base_path: channel.api_base_path().to_string(),
+            page_route: channel.page_route().to_string(),
+            provider_id: cfg.provider_id,
+            model,
+            base_url: cfg.base_url,
+            api_key_configured,
+            key_source: cfg.key_source,
+            key_hint,
+            persisted: cfg.persisted,
+            persistence_available: self.data_dir.is_some(),
+            route,
+            health,
+            verification,
+            presets: builtin_byok_presets_for_channel(channel),
+            pricing,
+            telemetry,
+        }
+    }
+
+    /// Returns combined overview across both independent Image and Text BYOK channels (`GET /api/micro/byok`).
+    pub fn byok_overview(&self) -> ByokOverview {
+        let image = self.byok_channel_info(ByokChannel::Image);
+        let text = self.byok_channel_info(ByokChannel::Text);
+        let default_luna_policy = *self.default_luna_policy.read();
+        let capabilities = ByokCapabilities {
+            local_ml_ready: true,
+            image_generation_ready: image.api_key_configured,
+            luna_director_ready: text.api_key_configured
+                && default_luna_policy != LunaEscalationPolicy::Off,
+            semantic_vision_ready: text.api_key_configured,
+        };
+        ByokOverview {
+            image,
+            text,
+            capabilities,
+        }
+    }
+
+    /// Validates and updates one BYOK channel (`image` or `text`) without altering the other channel.
+    pub fn update_byok_channel_config(
+        &self,
+        channel: ByokChannel,
+        update: ByokChannelConfigUpdate,
+    ) -> Result<ByokChannelInfo, FabricError> {
+        let validated_key = if update.clear_api_key.unwrap_or(false) {
+            None
+        } else if let Some(ref raw_key) = update.api_key {
+            if raw_key.trim().is_empty() {
+                None
+            } else {
+                Some(validate_byok_api_key(raw_key)?)
+            }
+        } else {
+            None
+        };
+
+        let validated_base_url = match update.base_url.as_deref() {
+            Some(raw_url) if !raw_url.trim().is_empty() => Some(validate_byok_base_url(raw_url)?),
+            _ => None,
+        };
+
+        let model_field_name = match channel {
+            ByokChannel::Image => "image model",
+            ByokChannel::Text => "text model",
+        };
+        let validated_model = match update.model.as_deref() {
+            Some(raw_model) if !raw_model.trim().is_empty() => {
+                Some(validate_byok_model_id(raw_model, model_field_name)?)
+            }
+            _ => None,
+        };
+
+        let persistence_available = self.data_dir.is_some();
+        let mut connection_changed = false;
+
+        let target_state = match channel {
+            ByokChannel::Image => &self.sunburst_config,
+            ByokChannel::Text => &self.text_byok_config,
+        };
+
+        {
+            let mut cfg = target_state.write();
+
+            if update.clear_api_key.unwrap_or(false) {
+                if cfg.api_key.is_some() {
+                    connection_changed = true;
+                }
+                cfg.api_key = None;
+                cfg.key_source = ByokKeySource::None;
+                cfg.persisted = false;
+            } else if let Some(new_key) = validated_key {
+                let want_persist =
+                    persistence_available && update.persist_key.unwrap_or(cfg.persisted);
+                cfg.api_key = Some(new_key);
+                cfg.persisted = want_persist;
+                cfg.key_source = if want_persist {
+                    ByokKeySource::Vault
+                } else {
+                    ByokKeySource::Memory
+                };
+                connection_changed = true;
+            } else if let Some(want_persist) = update.persist_key {
+                if cfg.api_key.is_some() {
+                    let effective_persist = persistence_available && want_persist;
+                    cfg.persisted = effective_persist;
+                    if effective_persist {
+                        cfg.key_source = ByokKeySource::Vault;
+                    } else if cfg.key_source == ByokKeySource::Vault {
+                        cfg.key_source = ByokKeySource::Memory;
+                    }
+                } else {
+                    cfg.persisted = false;
+                }
+            }
+
+            if let Some(url) = validated_base_url {
+                if cfg.base_url != url {
+                    connection_changed = true;
+                }
+                cfg.base_url = url.clone();
+                if update.provider_id.is_none() {
+                    cfg.provider_id = infer_provider_id_from_url_for_channel(&url, channel);
+                }
+            }
+
+            if let Some(ref pid) = update.provider_id {
+                if !pid.trim().is_empty() {
+                    cfg.provider_id = normalize_byok_provider_id(pid);
+                }
+            }
+
+            if let Some(model) = validated_model {
+                match channel {
+                    ByokChannel::Image => {
+                        if cfg.model != model {
+                            connection_changed = true;
+                        }
+                        cfg.model = model;
+                    }
+                    ByokChannel::Text => {
+                        if cfg.luna_model != model {
+                            connection_changed = true;
+                        }
+                        cfg.model = model.clone();
+                        cfg.luna_model = model;
+                    }
+                }
+            }
+        }
+
+        // Keep execution routing & Luna escalation automated whenever keys change.
+        if update.clear_api_key.unwrap_or(false) || update.api_key.is_some() {
+            match channel {
+                ByokChannel::Image => {
+                    *self.default_hybrid_mode.write() = HybridExecutionMode::Hybrid;
+                }
+                ByokChannel::Text => {
+                    *self.default_luna_policy.write() = LunaEscalationPolicy::Auto;
+                }
+            }
+        }
+
+        if connection_changed {
+            let active_provider_id = target_state.read().provider_id.clone();
+            self.provider_router
+                .reset_circuit(Some(&active_provider_id));
+            match channel {
+                ByokChannel::Image => {
+                    *self.byok_verification.write() = ByokVerificationState::default()
+                }
+                ByokChannel::Text => {
+                    *self.text_byok_verification.write() = ByokVerificationState::default();
+                }
+            }
+        }
+
+        self.persist_byok_vault_snapshot()?;
+        Ok(self.byok_channel_info(channel))
+    }
+
+    /// Probes the configured (or candidate) provider for a specific BYOK channel (`image` or `text`).
+    pub async fn verify_byok_channel_connection(
+        &self,
+        channel: ByokChannel,
+        req: ByokChannelVerifyRequest,
+    ) -> Result<ByokVerificationState, FabricError> {
+        let mut candidate = match channel {
+            ByokChannel::Image => self.sunburst_config.read().clone(),
+            ByokChannel::Text => self.text_byok_config.read().clone(),
+        };
+        let mut has_overrides = false;
+
+        if let Some(ref raw_url) = req.base_url {
+            if !raw_url.trim().is_empty() {
+                let normalized = validate_byok_base_url(raw_url)?;
+                if normalized != candidate.base_url {
+                    has_overrides = true;
+                }
+                candidate.base_url = normalized;
+            }
+        }
+        if let Some(ref raw_key) = req.api_key {
+            if !raw_key.trim().is_empty() {
+                let valid_key = validate_byok_api_key(raw_key)?;
+                candidate.api_key = Some(valid_key);
+                has_overrides = true;
+            }
+        }
+        if let Some(ref raw_model) = req.model {
+            if !raw_model.trim().is_empty() {
+                let field = match channel {
+                    ByokChannel::Image => "image model",
+                    ByokChannel::Text => "text model",
+                };
+                let valid_model = validate_byok_model_id(raw_model, field)?;
+                match channel {
+                    ByokChannel::Image => {
+                        if valid_model != candidate.model {
+                            has_overrides = true;
+                        }
+                        candidate.model = valid_model;
+                    }
+                    ByokChannel::Text => {
+                        if valid_model != candidate.luna_model {
+                            has_overrides = true;
+                        }
+                        candidate.model = valid_model.clone();
+                        candidate.luna_model = valid_model;
+                    }
+                }
+            }
+        }
+        if let Some(ref pid) = req.provider_id {
+            if !pid.trim().is_empty() {
+                candidate.provider_id = normalize_byok_provider_id(pid);
+            }
+        }
+
+        let allows_keyless = self.provider_router.allows_keyless(channel, &candidate);
+        if candidate.api_key.is_none() && !allows_keyless {
+            let state = ByokVerificationState {
+                status: ByokVerificationStatus::InvalidKey,
+                checked_at: Some(Utc::now().to_rfc3339()),
+                latency_ms: Some(0),
+                message: Some(
+                    "Enter an API key first to verify this provider endpoint.".to_string(),
+                ),
+                http_status: None,
+                models_count: None,
+                model_found: None,
+                image_model_found: None,
+                luna_model_found: None,
+            };
+            if !has_overrides {
+                match channel {
+                    ByokChannel::Image => *self.byok_verification.write() = state.clone(),
+                    ByokChannel::Text => *self.text_byok_verification.write() = state.clone(),
+                }
+            }
+            return Ok(state);
+        }
+
+        let result = self.provider_router.verify(channel, &candidate).await;
+        if !has_overrides {
+            match channel {
+                ByokChannel::Image => *self.byok_verification.write() = result.clone(),
+                ByokChannel::Text => *self.text_byok_verification.write() = result.clone(),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Returns the `gpt-image-2.6-sunburst` + `gpt-6-luna` hybrid model card, BYOK status,
+    /// provider presets, exact rate card, and telemetry.
     pub fn hybrid_model_info(&self) -> HybridModelInfo {
         let cfg = self.sunburst_config.read().clone();
+        let text_cfg = self.text_byok_config.read().clone();
         let default_mode = *self.default_hybrid_mode.read();
         let default_luna_policy = *self.default_luna_policy.read();
         let telemetry = self.hybrid_telemetry.read().clone();
+        let verification = self.byok_verification.read().clone();
+        let api_key_configured = cfg.api_key.is_some();
+        let text_key_configured = text_cfg.api_key.is_some();
+        let key_hint = cfg.api_key.as_deref().map(mask_api_key_hint);
+        let persistence_available = self.data_dir.is_some();
+        let capabilities = ByokCapabilities {
+            local_ml_ready: true,
+            image_generation_ready: api_key_configured,
+            luna_director_ready: text_key_configured
+                && default_luna_policy != LunaEscalationPolicy::Off,
+            semantic_vision_ready: text_key_configured,
+        };
+        let onboarding_ready = api_key_configured
+            && matches!(
+                verification.status,
+                ByokVerificationStatus::Verified | ByokVerificationStatus::Unverified
+            );
+
         HybridModelInfo {
             runtime: "HEAV3NS-MICRO v1.0.3 · Hybrid ML + Sunburst + Luna".to_string(),
-            model: cfg.model,
-            luna_model: LunaClient::resolve_luna_model(),
+            provider_id: cfg.provider_id.clone(),
+            model: cfg.model.clone(),
+            luna_model: LunaClient::resolve_luna_model_for_config(&text_cfg),
             base_url: cfg.base_url,
-            api_key_configured: cfg.api_key.is_some(),
+            api_key_configured,
+            key_source: cfg.key_source,
+            key_hint,
+            persisted: cfg.persisted,
+            persistence_available,
+            onboarding_ready,
             default_mode,
             default_luna_policy,
+            capabilities,
+            verification,
+            presets: builtin_byok_presets(),
             pricing: SunburstPricing::sunburst_v2_6(),
             telemetry,
         }
     }
 
-    /// Updates runtime configuration (API key in memory, base URL, default hybrid mode & Luna policy).
-    pub fn update_hybrid_config(&self, update: HybridConfigUpdate) -> HybridModelInfo {
+    /// Validates and updates runtime BYOK configuration (legacy combined endpoint; updates the
+    /// image channel and synchronizes shared fields onto the text channel when provided).
+    pub fn update_hybrid_config(
+        &self,
+        update: HybridConfigUpdate,
+    ) -> Result<HybridModelInfo, FabricError> {
+        let validated_key = if update.clear_api_key.unwrap_or(false) {
+            None
+        } else if let Some(ref raw_key) = update.api_key {
+            if raw_key.trim().is_empty() {
+                None
+            } else {
+                Some(validate_byok_api_key(raw_key)?)
+            }
+        } else {
+            None
+        };
+
+        let validated_base_url = match update.base_url.as_deref() {
+            Some(raw_url) if !raw_url.trim().is_empty() => Some(validate_byok_base_url(raw_url)?),
+            _ => None,
+        };
+
+        let validated_model = match update.model.as_deref() {
+            Some(raw_model) if !raw_model.trim().is_empty() => {
+                Some(validate_byok_model_id(raw_model, "image model")?)
+            }
+            _ => None,
+        };
+
+        let validated_luna_model = match update.luna_model.as_deref() {
+            Some(raw_luna) if !raw_luna.trim().is_empty() => {
+                Some(validate_byok_model_id(raw_luna, "Luna model")?)
+            }
+            _ => None,
+        };
+
+        let persistence_available = self.data_dir.is_some();
+        let mut connection_changed = false;
+
         {
             let mut cfg = self.sunburst_config.write();
+            let mut text_cfg = self.text_byok_config.write();
+
             if update.clear_api_key.unwrap_or(false) {
+                if cfg.api_key.is_some() {
+                    connection_changed = true;
+                }
                 cfg.api_key = None;
-            } else if let Some(key) = update.api_key {
-                let trimmed = key.trim().to_string();
-                if !trimmed.is_empty() {
-                    cfg.api_key = Some(trimmed);
+                cfg.key_source = ByokKeySource::None;
+                cfg.persisted = false;
+                text_cfg.api_key = None;
+                text_cfg.key_source = ByokKeySource::None;
+                text_cfg.persisted = false;
+            } else if let Some(new_key) = validated_key {
+                let want_persist =
+                    persistence_available && update.persist_key.unwrap_or(cfg.persisted);
+                cfg.api_key = Some(new_key.clone());
+                cfg.persisted = want_persist;
+                cfg.key_source = if want_persist {
+                    ByokKeySource::Vault
+                } else {
+                    ByokKeySource::Memory
+                };
+                text_cfg.api_key = Some(new_key);
+                text_cfg.persisted = want_persist;
+                text_cfg.key_source = cfg.key_source;
+                connection_changed = true;
+            } else if let Some(want_persist) = update.persist_key {
+                if cfg.api_key.is_some() {
+                    let effective_persist = persistence_available && want_persist;
+                    cfg.persisted = effective_persist;
+                    if effective_persist {
+                        cfg.key_source = ByokKeySource::Vault;
+                    } else if cfg.key_source == ByokKeySource::Vault {
+                        cfg.key_source = ByokKeySource::Memory;
+                    }
+                } else {
+                    cfg.persisted = false;
                 }
             }
-            if let Some(url) = update.base_url {
-                let trimmed = url.trim().trim_end_matches('/').to_string();
-                if !trimmed.is_empty() {
-                    cfg.base_url = trimmed;
+
+            if let Some(url) = validated_base_url {
+                if cfg.base_url != url {
+                    connection_changed = true;
                 }
+                cfg.base_url = url.clone();
+                text_cfg.base_url = url.clone();
+                if update.provider_id.is_none() {
+                    cfg.provider_id = infer_provider_id_from_url(&url);
+                    text_cfg.provider_id =
+                        infer_provider_id_from_url_for_channel(&url, ByokChannel::Text);
+                }
+            }
+
+            if let Some(ref pid) = update.provider_id {
+                if !pid.trim().is_empty() {
+                    let norm = normalize_byok_provider_id(pid);
+                    cfg.provider_id = norm.clone();
+                    text_cfg.provider_id = norm;
+                }
+            }
+
+            if let Some(model) = validated_model {
+                if cfg.model != model {
+                    connection_changed = true;
+                }
+                cfg.model = model;
+            }
+
+            if let Some(luna_model) = validated_luna_model {
+                if text_cfg.luna_model != luna_model {
+                    connection_changed = true;
+                }
+                cfg.luna_model = luna_model.clone();
+                text_cfg.model = luna_model.clone();
+                text_cfg.luna_model = luna_model;
             }
         }
+
         if let Some(mode) = update.default_mode {
             *self.default_hybrid_mode.write() = mode;
+        } else if update.clear_api_key.unwrap_or(false) || update.api_key.is_some() {
+            *self.default_hybrid_mode.write() = HybridExecutionMode::Hybrid;
         }
         if let Some(policy) = update.default_luna_policy {
             *self.default_luna_policy.write() = policy;
+        } else if update.clear_api_key.unwrap_or(false) || update.api_key.is_some() {
+            *self.default_luna_policy.write() = LunaEscalationPolicy::Auto;
         }
-        self.hybrid_model_info()
+        if connection_changed {
+            *self.byok_verification.write() = ByokVerificationState::default();
+            *self.text_byok_verification.write() = ByokVerificationState::default();
+        }
+
+        self.persist_byok_vault_snapshot()?;
+        Ok(self.hybrid_model_info())
+    }
+
+    /// Probes the configured (or candidate) OpenAI-compatible BYOK provider via `GET {base_url}/models`
+    /// and caches the verification state when testing the active configuration.
+    pub async fn verify_hybrid_connection(
+        &self,
+        req: HybridVerifyRequest,
+    ) -> Result<ByokVerificationState, FabricError> {
+        let mut candidate = self.sunburst_config.read().clone();
+        candidate.luna_model = self.text_byok_config.read().luna_model.clone();
+        let mut has_overrides = false;
+
+        if let Some(ref raw_url) = req.base_url {
+            if !raw_url.trim().is_empty() {
+                let normalized = validate_byok_base_url(raw_url)?;
+                if normalized != candidate.base_url {
+                    has_overrides = true;
+                }
+                candidate.base_url = normalized;
+            }
+        }
+        if let Some(ref raw_key) = req.api_key {
+            if !raw_key.trim().is_empty() {
+                let valid_key = validate_byok_api_key(raw_key)?;
+                candidate.api_key = Some(valid_key);
+                has_overrides = true;
+            }
+        }
+        if let Some(ref raw_model) = req.model {
+            if !raw_model.trim().is_empty() {
+                let valid_model = validate_byok_model_id(raw_model, "image model")?;
+                if valid_model != candidate.model {
+                    has_overrides = true;
+                }
+                candidate.model = valid_model;
+            }
+        }
+        if let Some(ref raw_luna) = req.luna_model {
+            if !raw_luna.trim().is_empty() {
+                let valid_luna = validate_byok_model_id(raw_luna, "Luna model")?;
+                if valid_luna != candidate.luna_model {
+                    has_overrides = true;
+                }
+                candidate.luna_model = valid_luna;
+            }
+        }
+        if let Some(ref pid) = req.provider_id {
+            if !pid.trim().is_empty() {
+                candidate.provider_id = normalize_byok_provider_id(pid);
+            }
+        }
+
+        if candidate.api_key.is_none() && candidate.provider_id != "litellm" {
+            let state = ByokVerificationState {
+                status: ByokVerificationStatus::InvalidKey,
+                checked_at: Some(Utc::now().to_rfc3339()),
+                latency_ms: Some(0),
+                message: Some(
+                    "Enter an API key first to verify this provider endpoint.".to_string(),
+                ),
+                http_status: None,
+                models_count: None,
+                model_found: None,
+                image_model_found: None,
+                luna_model_found: None,
+            };
+            if !has_overrides {
+                *self.byok_verification.write() = state.clone();
+            }
+            return Ok(state);
+        }
+
+        let result = self
+            .provider_router
+            .verify(ByokChannel::Image, &candidate)
+            .await;
+        if !has_overrides {
+            *self.byok_verification.write() = result.clone();
+        }
+        Ok(result)
     }
 
     /// Executes a hybrid Traditional ML + `gpt-image-2.6-sunburst` interactive composition turn
@@ -1294,8 +2004,9 @@ impl PseudoInferenceEngine {
         let plan_ms = plan_start.elapsed().as_millis() as u64;
 
         // 3b. Stage 2b — Deterministic Escalation Gate (offload repeatable tasks to ML;
-        // escalate to `gpt-6-luna` via `/v1/responses` ONLY when genuinely necessary).
+        // escalate to the configured Text AI BYOK model via `/v1/responses` ONLY when necessary).
         let cfg = self.sunburst_config.read().clone();
+        let text_cfg = self.text_byok_config.read().clone();
         let luna_policy = req
             .luna_policy
             .unwrap_or_else(|| *self.default_luna_policy.read());
@@ -1331,7 +2042,7 @@ impl PseudoInferenceEngine {
 
             if let Some(advice) = cached_advice {
                 llm_escalated = false;
-                llm_model = Some(LunaClient::resolve_luna_model());
+                llm_model = Some(LunaClient::resolve_luna_model_for_config(&text_cfg));
                 escalation_reason = format!(
                     "{} (served from bounded local Luna cache — $0.00)",
                     escalation.reason
@@ -1346,7 +2057,7 @@ impl PseudoInferenceEngine {
                 }
                 plan.composition_diff =
                     compute_composition_diff(prior_layers.as_ref(), &plan.layers);
-            } else if cfg.api_key.is_some() {
+            } else if text_cfg.api_key.is_some() {
                 let consult_req = LunaConsultRequest {
                     user_prompt: prompt.clone(),
                     layers: plan.layers.clone(),
@@ -1354,7 +2065,11 @@ impl PseudoInferenceEngine {
                     escalation_reason: escalation.reason.clone(),
                     session_cache_key: format!("dreambees-luna-{}", session.session_fingerprint),
                 };
-                match self.luna_client.consult(&cfg, &consult_req).await {
+                match self
+                    .provider_router
+                    .consult_text(&text_cfg, &consult_req)
+                    .await
+                {
                     Ok(luna_res) => {
                         {
                             let est_bytes =
@@ -1530,7 +2245,7 @@ impl PseudoInferenceEngine {
                 prompt_cache_key: Some(session_cache_key),
             };
             match self
-                .sunburst_client
+                .provider_router
                 .generate_image(&cfg, &gen_req, self.data_dir.as_deref())
                 .await
             {

@@ -8,10 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::errors::FabricError;
 use crate::domain::ml::creative_assistant::{
     build_contextual_suggestions, classify_creative_intent, compute_composition_diff,
     mine_shard_creative_knowledge, parse_chat_directives, synthesize_creative_reply,
-    CreativeIntent, LayerDelta,
+    CreativeIntent, LayerDelta, LUNA_MODEL_ID,
 };
 use crate::domain::ml::mood_classifier::detect_query_moods;
 use crate::domain::ml::style_classifier::detect_query_styles;
@@ -710,6 +711,995 @@ pub fn build_composition_plan(
     }
 }
 
+/// Independent BYOK modality channel with its own URL schema, provider presets, and credentials.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokChannel {
+    /// Image generation models (`POST /images/generations`, e.g. `gpt-image-2.6-sunburst`).
+    Image,
+    /// AI text generation & multimodal reasoning models (`POST /responses`, e.g. `gpt-6-luna`).
+    Text,
+}
+
+impl ByokChannel {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Text => "text",
+        }
+    }
+
+    pub const fn api_base_path(&self) -> &'static str {
+        match self {
+            Self::Image => "/api/micro/byok/image",
+            Self::Text => "/api/micro/byok/text",
+        }
+    }
+
+    pub const fn page_route(&self) -> &'static str {
+        match self {
+            Self::Image => "/settings/byok/image",
+            Self::Text => "/settings/byok/text",
+        }
+    }
+}
+
+/// Origin of the active BYOK API key.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokKeySource {
+    #[default]
+    None,
+    Environment,
+    Memory,
+    Vault,
+}
+
+/// Live connectivity verification state for the configured BYOK provider.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokVerificationStatus {
+    #[default]
+    Unverified,
+    Verified,
+    InvalidKey,
+    Unreachable,
+    Error,
+}
+
+/// Detailed diagnostic result of a BYOK provider verification probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ByokVerificationState {
+    pub status: ByokVerificationStatus,
+    pub checked_at: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub message: Option<String>,
+    pub http_status: Option<u16>,
+    pub models_count: Option<usize>,
+    pub model_found: Option<bool>,
+    pub image_model_found: Option<bool>,
+    pub luna_model_found: Option<bool>,
+}
+
+/// Grouping category for BYOK providers in Settings UI and provider catalog.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokProviderCategory {
+    Cloud,
+    Gateway,
+    Local,
+}
+
+/// Wire protocol spoken by a BYOK provider adapter.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokWireProtocol {
+    OpenAiImages,
+    OpenAiResponses,
+    OpenAiChat,
+    AnthropicMessages,
+    GeminiOpenAi,
+    BflFlux,
+    FalRun,
+    ReplicatePredictions,
+    IdeogramV3,
+    StabilityV2Beta,
+}
+
+/// Authentication header scheme required by a BYOK provider adapter.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokAuthScheme {
+    Bearer,
+    AnthropicApiKey,
+    BflXKey,
+    FalKey,
+    IdeogramApiKey,
+}
+
+/// Circuit breaker state tracked per provider by `ByokProviderRouter`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ByokCircuitState {
+    #[default]
+    Closed,
+    Degraded,
+    Open,
+}
+
+/// Live health, latency EMA, and circuit-breaker telemetry for a registered BYOK provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ByokProviderHealth {
+    pub provider_id: String,
+    pub circuit_state: ByokCircuitState,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub consecutive_failures: u32,
+    pub avg_latency_ms: Option<u64>,
+    pub last_error: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_failure_at: Option<String>,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl ByokProviderHealth {
+    pub fn healthy_default(provider_id: impl Into<String>) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            circuit_state: ByokCircuitState::Closed,
+            ..Default::default()
+        }
+    }
+}
+
+/// Resolved routing descriptor returned by `ByokProviderRouter`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByokRouteDescriptor {
+    pub provider_id: String,
+    pub display_name: String,
+    pub channel: ByokChannel,
+    pub wire_protocol: ByokWireProtocol,
+    pub auth_scheme: ByokAuthScheme,
+    pub base_url: String,
+    pub model: String,
+    pub supports_keyless: bool,
+}
+
+/// Curated provider preset for guided BYOK onboarding.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByokProviderPreset {
+    pub id: String,
+    pub channel: ByokChannel,
+    pub category: ByokProviderCategory,
+    pub wire_protocol: ByokWireProtocol,
+    pub auth_scheme: ByokAuthScheme,
+    pub name: String,
+    pub description: String,
+    pub base_url: String,
+    pub default_model: String,
+    pub recommended_models: Vec<String>,
+    pub default_image_model: String,
+    pub default_luna_model: String,
+    pub key_placeholder: String,
+    pub key_prefix_hint: Option<String>,
+    pub docs_url: String,
+    pub models_url: String,
+    pub requires_api_key: bool,
+    pub supports_responses_api: bool,
+    pub recommended: bool,
+}
+
+/// Active studio capabilities unlocked by local ML and the current BYOK setup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ByokCapabilities {
+    pub local_ml_ready: bool,
+    pub image_generation_ready: bool,
+    pub luna_director_ready: bool,
+    pub semantic_vision_ready: bool,
+}
+
+/// Returns curated provider presets specifically for Image Generation BYOK (`/api/micro/byok/image`).
+pub fn builtin_image_byok_presets() -> Vec<ByokProviderPreset> {
+    vec![
+        ByokProviderPreset {
+            id: "openai".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "OpenAI Images".to_string(),
+            description: "Sunburst and GPT Image 2 native generation.".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            default_model: SUNBURST_MODEL_ID.to_string(),
+            recommended_models: vec![SUNBURST_MODEL_ID.to_string(), "gpt-image-2".to_string()],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "sk-proj-...".to_string(),
+            key_prefix_hint: Some("sk-".to_string()),
+            docs_url: "https://platform.openai.com/api-keys".to_string(),
+            models_url: "https://platform.openai.com/docs/guides/image-generation".to_string(),
+            requires_api_key: true,
+            supports_responses_api: true,
+            recommended: true,
+        },
+        ByokProviderPreset {
+            id: "gemini".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::GeminiOpenAi,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Google · Nano Banana 3".to_string(),
+            description: "Nano Banana 3 native image generation & layered editing.".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            default_model: "gemini-nano-banana-3".to_string(),
+            recommended_models: vec!["gemini-nano-banana-3".to_string()],
+            default_image_model: "gemini-nano-banana-3".to_string(),
+            default_luna_model: "gemini-4-neon".to_string(),
+            key_placeholder: "AIzaSy...".to_string(),
+            key_prefix_hint: Some("AIza".to_string()),
+            docs_url: "https://aistudio.google.com/apikey".to_string(),
+            models_url: "https://ai.google.dev/gemini-api/docs/image-generation".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "bfl".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::BflFlux,
+            auth_scheme: ByokAuthScheme::BflXKey,
+            name: "Black Forest Labs · FLUX 3".to_string(),
+            description: "FLUX 3.1, FLUX 3, and FLUX.2 Pro via native x-key.".to_string(),
+            base_url: "https://api.bfl.ai/v1".to_string(),
+            default_model: "flux-3.1-image".to_string(),
+            recommended_models: vec![
+                "flux-3.1-image".to_string(),
+                "flux-3-image".to_string(),
+                "flux-2-pro".to_string(),
+            ],
+            default_image_model: "flux-3.1-image".to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "bfl_... (x-key)".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://dashboard.bfl.ai/keys".to_string(),
+            models_url: "https://docs.bfl.ai".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "fal".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::FalRun,
+            auth_scheme: ByokAuthScheme::FalKey,
+            name: "fal.ai".to_string(),
+            description: "Low-latency FLUX.2 Pro and Nano Banana Pro endpoints.".to_string(),
+            base_url: "https://fal.run".to_string(),
+            default_model: "fal-ai/flux-2-pro".to_string(),
+            recommended_models: vec![
+                "fal-ai/flux-2-pro".to_string(),
+                "fal-ai/nano-banana-pro".to_string(),
+                "fal-ai/flux-2-flex".to_string(),
+            ],
+            default_image_model: "fal-ai/flux-2-pro".to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "key_id:key_secret".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://fal.ai/dashboard/keys".to_string(),
+            models_url: "https://fal.ai/models?categories=text-to-image".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "replicate".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::ReplicatePredictions,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Replicate".to_string(),
+            description: "FLUX.2 Pro, Ideogram v3, and SD 3.5 via Predictions API.".to_string(),
+            base_url: "https://api.replicate.com/v1".to_string(),
+            default_model: "black-forest-labs/flux-2-pro".to_string(),
+            recommended_models: vec![
+                "black-forest-labs/flux-2-pro".to_string(),
+                "ideogram-ai/ideogram-v3-quality".to_string(),
+                "stability-ai/stable-diffusion-3.5-large".to_string(),
+            ],
+            default_image_model: "black-forest-labs/flux-2-pro".to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "r8_...".to_string(),
+            key_prefix_hint: Some("r8_".to_string()),
+            docs_url: "https://replicate.com/account/api-tokens".to_string(),
+            models_url: "https://replicate.com/collections/text-to-image".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "ideogram".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::IdeogramV3,
+            auth_scheme: ByokAuthScheme::IdeogramApiKey,
+            name: "Ideogram v3".to_string(),
+            description: "Precision typography and graphic design via native Api-Key.".to_string(),
+            base_url: "https://api.ideogram.ai".to_string(),
+            default_model: "ideogram-v3-quality".to_string(),
+            recommended_models: vec![
+                "ideogram-v3-quality".to_string(),
+                "ideogram-v3-balanced".to_string(),
+                "ideogram-v3-turbo".to_string(),
+            ],
+            default_image_model: "ideogram-v3-quality".to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "Paste Ideogram Api-Key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://ideogram.ai/manage-api".to_string(),
+            models_url: "https://developer.ideogram.ai/api-reference/api-reference/generate-v3"
+                .to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "stability".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::StabilityV2Beta,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Stability AI".to_string(),
+            description: "Stable Image Ultra, Core, and SD 3.5 Large via v2beta.".to_string(),
+            base_url: "https://api.stability.ai".to_string(),
+            default_model: "stable-image-ultra".to_string(),
+            recommended_models: vec![
+                "stable-image-ultra".to_string(),
+                "stable-image-core".to_string(),
+                "sd3.5-large".to_string(),
+            ],
+            default_image_model: "stable-image-ultra".to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "sk-...".to_string(),
+            key_prefix_hint: Some("sk-".to_string()),
+            docs_url: "https://platform.stability.ai/account/keys".to_string(),
+            models_url: "https://platform.stability.ai/docs/api-reference".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "xai".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "xAI Grok Imagine".to_string(),
+            description: "Grok Imagine 2.0 native image generation via xAI.".to_string(),
+            base_url: "https://api.x.ai/v1".to_string(),
+            default_model: "grok-imagine-image-2.0".to_string(),
+            recommended_models: vec![
+                "grok-imagine-image-2.0".to_string(),
+                "grok-imagine-image".to_string(),
+            ],
+            default_image_model: "grok-imagine-image-2.0".to_string(),
+            default_luna_model: "grok-4.7".to_string(),
+            key_placeholder: "xai-...".to_string(),
+            key_prefix_hint: Some("xai-".to_string()),
+            docs_url: "https://console.x.ai".to_string(),
+            models_url: "https://docs.x.ai/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "together".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Together AI Images".to_string(),
+            description: "Fast FLUX.2 Pro, Max, and Dev image inference.".to_string(),
+            base_url: "https://api.together.xyz/v1".to_string(),
+            default_model: "black-forest-labs/FLUX.2-pro".to_string(),
+            recommended_models: vec![
+                "black-forest-labs/FLUX.2-pro".to_string(),
+                "black-forest-labs/FLUX.2-max".to_string(),
+                "black-forest-labs/FLUX.2-dev".to_string(),
+            ],
+            default_image_model: "black-forest-labs/FLUX.2-pro".to_string(),
+            default_luna_model: "meta-llama/Llama-4-Maverick-17B-128E-Instruct".to_string(),
+            key_placeholder: "Paste Together API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://api.together.xyz/settings/api-keys".to_string(),
+            models_url: "https://api.together.xyz/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "openrouter".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Gateway,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "OpenRouter Images".to_string(),
+            description: "Route GPT Image 2 and FLUX.2 Pro with one key.".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            default_model: "openai/gpt-image-2".to_string(),
+            recommended_models: vec![
+                "openai/gpt-image-2".to_string(),
+                "black-forest-labs/flux.2-pro".to_string(),
+            ],
+            default_image_model: "openai/gpt-image-2".to_string(),
+            default_luna_model: "openai/gpt-6-luna".to_string(),
+            key_placeholder: "sk-or-v1-...".to_string(),
+            key_prefix_hint: Some("sk-or-".to_string()),
+            docs_url: "https://openrouter.ai/keys".to_string(),
+            models_url: "https://openrouter.ai/models?output_modalities=image".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "litellm".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Local,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Local / LiteLLM Proxy".to_string(),
+            description: "Self-hosted LiteLLM or FLUX.2 local image proxy.".to_string(),
+            base_url: "http://localhost:4000/v1".to_string(),
+            default_model: SUNBURST_MODEL_ID.to_string(),
+            recommended_models: vec![SUNBURST_MODEL_ID.to_string(), "flux-2-dev".to_string()],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "sk-local-... (optional)".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://docs.litellm.ai/docs/image_generation".to_string(),
+            models_url: "https://docs.litellm.ai/docs/image_generation".to_string(),
+            requires_api_key: false,
+            supports_responses_api: true,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "custom".to_string(),
+            channel: ByokChannel::Image,
+            category: ByokProviderCategory::Gateway,
+            wire_protocol: ByokWireProtocol::OpenAiImages,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Custom Image Endpoint".to_string(),
+            description: "Any OpenAI-compatible /images/generations URL.".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            default_model: SUNBURST_MODEL_ID.to_string(),
+            recommended_models: vec![SUNBURST_MODEL_ID.to_string(), "gpt-image-2".to_string()],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "Paste image provider API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://platform.openai.com/docs/api-reference/images".to_string(),
+            models_url: "https://platform.openai.com/docs/api-reference/images".to_string(),
+            requires_api_key: true,
+            supports_responses_api: true,
+            recommended: false,
+        },
+    ]
+}
+
+/// Returns curated provider presets specifically for AI Text Generation BYOK (`/api/micro/byok/text`).
+pub fn builtin_text_byok_presets() -> Vec<ByokProviderPreset> {
+    vec![
+        ByokProviderPreset {
+            id: "openai".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiResponses,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "OpenAI GPT-6 & Luna".to_string(),
+            description: "GPT-6 Luna, 6.2 Astra & Sol reasoning and art direction.".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            default_model: LUNA_MODEL_ID.to_string(),
+            recommended_models: vec![
+                LUNA_MODEL_ID.to_string(),
+                "gpt-6.2-astra".to_string(),
+                "gpt-6.2-sol".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "sk-proj-...".to_string(),
+            key_prefix_hint: Some("sk-".to_string()),
+            docs_url: "https://platform.openai.com/api-keys".to_string(),
+            models_url: "https://platform.openai.com/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: true,
+            recommended: true,
+        },
+        ByokProviderPreset {
+            id: "anthropic".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::AnthropicMessages,
+            auth_scheme: ByokAuthScheme::AnthropicApiKey,
+            name: "Anthropic Claude 5.5".to_string(),
+            description: "Claude 5.5 Sonnet, Opus, Haiku & Fable 5.2 via x-api-key.".to_string(),
+            base_url: "https://api.anthropic.com/v1".to_string(),
+            default_model: "claude-sonnet-5-5".to_string(),
+            recommended_models: vec![
+                "claude-sonnet-5-5".to_string(),
+                "claude-opus-5-5".to_string(),
+                "claude-haiku-5-5".to_string(),
+                "claude-fable-5-2".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "claude-sonnet-5-5".to_string(),
+            key_placeholder: "sk-ant-api03-...".to_string(),
+            key_prefix_hint: Some("sk-ant-".to_string()),
+            docs_url: "https://console.anthropic.com/settings/keys".to_string(),
+            models_url: "https://docs.anthropic.com/en/docs/about-claude/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "gemini".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::GeminiOpenAi,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Google Gemini 4".to_string(),
+            description: "Gemini 4 Neon, Carbon, Hydrogen & Argon via AI Studio.".to_string(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_string(),
+            default_model: "gemini-4-neon".to_string(),
+            recommended_models: vec![
+                "gemini-4-neon".to_string(),
+                "gemini-4-carbon".to_string(),
+                "gemini-4-hydrogen".to_string(),
+                "gemini-4-argon".to_string(),
+            ],
+            default_image_model: "gemini-nano-banana-3".to_string(),
+            default_luna_model: "gemini-4-neon".to_string(),
+            key_placeholder: "AIzaSy...".to_string(),
+            key_prefix_hint: Some("AIza".to_string()),
+            docs_url: "https://aistudio.google.com/apikey".to_string(),
+            models_url: "https://ai.google.dev/gemini-api/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "openrouter".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Gateway,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "OpenRouter Text AI".to_string(),
+            description: "GPT-6, Claude 5.5, and Gemini 4 via one OpenRouter key.".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            default_model: "openai/gpt-6-luna".to_string(),
+            recommended_models: vec![
+                "openai/gpt-6-luna".to_string(),
+                "anthropic/claude-opus-5.5".to_string(),
+                "google/gemini-4-neon".to_string(),
+                "openai/gpt-6.2-astra".to_string(),
+            ],
+            default_image_model: "openai/gpt-image-2".to_string(),
+            default_luna_model: "openai/gpt-6-luna".to_string(),
+            key_placeholder: "sk-or-v1-...".to_string(),
+            key_prefix_hint: Some("sk-or-".to_string()),
+            docs_url: "https://openrouter.ai/keys".to_string(),
+            models_url: "https://openrouter.ai/models?output_modalities=text".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "groq".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Groq LPU".to_string(),
+            description: "Ultra-fast GPT-OSS 120B, Qwen 3.8, and Llama on LPU.".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
+            default_model: "openai/gpt-oss-120b".to_string(),
+            recommended_models: vec![
+                "openai/gpt-oss-120b".to_string(),
+                "qwen/qwen3.8-27b".to_string(),
+                "openai/gpt-oss-20b".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "openai/gpt-oss-120b".to_string(),
+            key_placeholder: "gsk_...".to_string(),
+            key_prefix_hint: Some("gsk_".to_string()),
+            docs_url: "https://console.groq.com/keys".to_string(),
+            models_url: "https://console.groq.com/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "xai".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "xAI Grok 4".to_string(),
+            description: "Grok 4.7 frontier and 4.20 reasoning via xAI API.".to_string(),
+            base_url: "https://api.x.ai/v1".to_string(),
+            default_model: "grok-4.7".to_string(),
+            recommended_models: vec!["grok-4.7".to_string(), "grok-4.20-reasoning".to_string()],
+            default_image_model: "grok-imagine-image-2.0".to_string(),
+            default_luna_model: "grok-4.7".to_string(),
+            key_placeholder: "xai-...".to_string(),
+            key_prefix_hint: Some("xai-".to_string()),
+            docs_url: "https://console.x.ai".to_string(),
+            models_url: "https://docs.x.ai/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "together".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Together AI Text".to_string(),
+            description: "Open-weights Llama 4 Maverick/Scout and Qwen 3 inference.".to_string(),
+            base_url: "https://api.together.xyz/v1".to_string(),
+            default_model: "meta-llama/Llama-4-Maverick-17B-128E-Instruct".to_string(),
+            recommended_models: vec![
+                "meta-llama/Llama-4-Maverick-17B-128E-Instruct".to_string(),
+                "meta-llama/Llama-4-Scout-17B-16E-Instruct".to_string(),
+                "Qwen/Qwen3-235B-A22B-Instruct-2507-tput".to_string(),
+            ],
+            default_image_model: "black-forest-labs/FLUX.2-pro".to_string(),
+            default_luna_model: "meta-llama/Llama-4-Maverick-17B-128E-Instruct".to_string(),
+            key_placeholder: "Paste Together API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://api.together.xyz/settings/api-keys".to_string(),
+            models_url: "https://api.together.xyz/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "deepseek".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "DeepSeek V4".to_string(),
+            description: "DeepSeek Flash and V4 Pro frontier reasoning & prompting.".to_string(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            default_model: "deepseek-flash".to_string(),
+            recommended_models: vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "deepseek-flash".to_string(),
+            key_placeholder: "sk-...".to_string(),
+            key_prefix_hint: Some("sk-".to_string()),
+            docs_url: "https://platform.deepseek.com/api_keys".to_string(),
+            models_url: "https://api-docs.deepseek.com".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "mistral".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Mistral AI 4".to_string(),
+            description: "Mistral Large 4, Small 4, and Magistral Medium reasoning.".to_string(),
+            base_url: "https://api.mistral.ai/v1".to_string(),
+            default_model: "mistral-large-4".to_string(),
+            recommended_models: vec![
+                "mistral-large-4".to_string(),
+                "mistral-small-4".to_string(),
+                "magistral-medium".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "mistral-large-4".to_string(),
+            key_placeholder: "Paste Mistral API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://console.mistral.ai/api-keys".to_string(),
+            models_url: "https://docs.mistral.ai/getting-started/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "cohere".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Cohere Command A".to_string(),
+            description: "Command A Plus, Reasoning, and Vision via Compatibility API.".to_string(),
+            base_url: "https://api.cohere.ai/compatibility/v1".to_string(),
+            default_model: "command-a-plus-05-2026".to_string(),
+            recommended_models: vec![
+                "command-a-plus-05-2026".to_string(),
+                "command-a-reasoning-08-2025".to_string(),
+                "command-a-vision-07-2025".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "command-a-plus-05-2026".to_string(),
+            key_placeholder: "Paste Cohere API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://dashboard.cohere.com/api-keys".to_string(),
+            models_url: "https://docs.cohere.com/docs/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "cerebras".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Cerebras Wafer-Scale".to_string(),
+            description: "Sub-second GPT-OSS 120B, Qwen 3.8, and Gemma 4 inference.".to_string(),
+            base_url: "https://api.cerebras.ai/v1".to_string(),
+            default_model: "gpt-oss-120b".to_string(),
+            recommended_models: vec![
+                "gpt-oss-120b".to_string(),
+                "qwen-3.8-27b".to_string(),
+                "gemma-4-31b".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "gpt-oss-120b".to_string(),
+            key_placeholder: "csk-...".to_string(),
+            key_prefix_hint: Some("csk-".to_string()),
+            docs_url: "https://cloud.cerebras.ai".to_string(),
+            models_url: "https://inference-docs.cerebras.ai/models/overview".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "fireworks".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Cloud,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Fireworks AI".to_string(),
+            description: "Serverless DeepSeek V4.1 Flash, Kimi K3.1 Pro, and Qwen 4 Max."
+                .to_string(),
+            base_url: "https://api.fireworks.ai/inference/v1".to_string(),
+            default_model: "deepseek-ai/DeepSeek-V4.1-Flash".to_string(),
+            recommended_models: vec![
+                "deepseek-ai/DeepSeek-V4.1-Flash".to_string(),
+                "moonshotai/Kimi-K3.1-Pro".to_string(),
+                "Qwen4-Max".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "deepseek-ai/DeepSeek-V4.1-Flash".to_string(),
+            key_placeholder: "fw_...".to_string(),
+            key_prefix_hint: Some("fw_".to_string()),
+            docs_url: "https://fireworks.ai/account/api-keys".to_string(),
+            models_url: "https://fireworks.ai/models".to_string(),
+            requires_api_key: true,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "ollama".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Local,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Local Ollama / LiteLLM".to_string(),
+            description: "Self-hosted Gemma 4, Qwen 3.8, or local LiteLLM server.".to_string(),
+            base_url: "http://localhost:11434/v1".to_string(),
+            default_model: "gemma4".to_string(),
+            recommended_models: vec![
+                "gemma4".to_string(),
+                "qwen3.8:27b-q4_K_M".to_string(),
+                "qwen3".to_string(),
+            ],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: "gemma4".to_string(),
+            key_placeholder: "ollama (optional)".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://ollama.com/library".to_string(),
+            models_url: "https://ollama.com/library".to_string(),
+            requires_api_key: false,
+            supports_responses_api: false,
+            recommended: false,
+        },
+        ByokProviderPreset {
+            id: "custom".to_string(),
+            channel: ByokChannel::Text,
+            category: ByokProviderCategory::Gateway,
+            wire_protocol: ByokWireProtocol::OpenAiChat,
+            auth_scheme: ByokAuthScheme::Bearer,
+            name: "Custom Text Endpoint".to_string(),
+            description: "Any OpenAI-compatible text or reasoning API URL.".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            default_model: LUNA_MODEL_ID.to_string(),
+            recommended_models: vec![LUNA_MODEL_ID.to_string(), "gpt-6.2-astra".to_string()],
+            default_image_model: SUNBURST_MODEL_ID.to_string(),
+            default_luna_model: LUNA_MODEL_ID.to_string(),
+            key_placeholder: "Paste text AI provider API key".to_string(),
+            key_prefix_hint: None,
+            docs_url: "https://platform.openai.com/docs/api-reference/chat".to_string(),
+            models_url: "https://platform.openai.com/docs/api-reference/chat".to_string(),
+            requires_api_key: true,
+            supports_responses_api: true,
+            recommended: false,
+        },
+    ]
+}
+
+/// Returns curated provider presets for a specific BYOK modality channel.
+pub fn builtin_byok_presets_for_channel(channel: ByokChannel) -> Vec<ByokProviderPreset> {
+    match channel {
+        ByokChannel::Image => builtin_image_byok_presets(),
+        ByokChannel::Text => builtin_text_byok_presets(),
+    }
+}
+
+/// Backwards-compatible alias returning the built-in image BYOK presets.
+pub fn builtin_byok_presets() -> Vec<ByokProviderPreset> {
+    builtin_image_byok_presets()
+}
+
+/// Infers the most likely BYOK provider preset ID from a base URL and modality channel.
+pub fn infer_provider_id_from_url_for_channel(base_url: &str, channel: ByokChannel) -> String {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.contains("api.openai.com") {
+        "openai".to_string()
+    } else if lower.contains("api.anthropic.com") {
+        "anthropic".to_string()
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        "gemini".to_string()
+    } else if lower.contains("openrouter.ai") {
+        "openrouter".to_string()
+    } else if lower.contains("api.bfl.ai") || lower.contains("bfl.ml") {
+        "bfl".to_string()
+    } else if lower.contains("fal.run") || lower.contains("fal.ai") {
+        "fal".to_string()
+    } else if lower.contains("api.groq.com") {
+        "groq".to_string()
+    } else if lower.contains("api.x.ai") {
+        "xai".to_string()
+    } else if lower.contains("api.together.xyz") {
+        "together".to_string()
+    } else if lower.contains("api.replicate.com") {
+        "replicate".to_string()
+    } else if lower.contains("api.ideogram.ai") {
+        "ideogram".to_string()
+    } else if lower.contains("api.stability.ai") {
+        "stability".to_string()
+    } else if lower.contains("api.deepseek.com") {
+        "deepseek".to_string()
+    } else if lower.contains("api.mistral.ai") {
+        "mistral".to_string()
+    } else if lower.contains("api.cohere.ai") || lower.contains("api.cohere.com") {
+        "cohere".to_string()
+    } else if lower.contains("api.cerebras.ai") {
+        "cerebras".to_string()
+    } else if lower.contains("api.fireworks.ai") {
+        "fireworks".to_string()
+    } else if lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("::1") {
+        match channel {
+            ByokChannel::Image => "litellm".to_string(),
+            ByokChannel::Text => "ollama".to_string(),
+        }
+    } else {
+        "custom".to_string()
+    }
+}
+
+/// Infers the most likely BYOK provider preset ID from a base URL (defaults to image channel).
+pub fn infer_provider_id_from_url(base_url: &str) -> String {
+    infer_provider_id_from_url_for_channel(base_url, ByokChannel::Image)
+}
+
+/// Validates and normalizes an OpenAI-compatible base URL.
+pub fn validate_byok_base_url(raw: &str) -> Result<String, FabricError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(FabricError::BadRequest(
+            "API base URL must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > 512 {
+        return Err(FabricError::BadRequest(
+            "API base URL is too long (max 512 characters)".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(FabricError::BadRequest(
+            "API base URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else {
+        return Err(FabricError::BadRequest(
+            "API base URL must start with https:// or http://".to_string(),
+        ));
+    };
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with(':') || host_part.starts_with('.') {
+        return Err(FabricError::BadRequest(
+            "API base URL must include a valid host (for example https://api.openai.com/v1)"
+                .to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and trims a BYOK API key before storing or probing it.
+pub fn validate_byok_api_key(raw: &str) -> Result<String, FabricError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FabricError::BadRequest(
+            "API key must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() < 4 || trimmed.len() > 512 {
+        return Err(FabricError::BadRequest(
+            "API key length looks invalid (expected between 4 and 512 characters)".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(FabricError::BadRequest(
+            "API key must not contain spaces or line breaks".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a BYOK model identifier (image model or Luna reasoning model).
+pub fn validate_byok_model_id(raw: &str, field: &str) -> Result<String, FabricError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(FabricError::BadRequest(format!(
+            "{field} must be between 1 and 128 characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(FabricError::BadRequest(format!(
+            "{field} must not contain whitespace or control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalizes a provider preset ID to a known provider slug or `"custom"`.
+pub fn normalize_byok_provider_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => "openai".to_string(),
+        "anthropic" | "claude" => "anthropic".to_string(),
+        "gemini" | "google" | "imagen" => "gemini".to_string(),
+        "openrouter" => "openrouter".to_string(),
+        "bfl" | "flux" | "black-forest-labs" => "bfl".to_string(),
+        "fal" | "fal-ai" | "fal.ai" => "fal".to_string(),
+        "groq" => "groq".to_string(),
+        "xai" | "grok" => "xai".to_string(),
+        "together" | "together-ai" => "together".to_string(),
+        "replicate" => "replicate".to_string(),
+        "ideogram" | "ideogram-v3" => "ideogram".to_string(),
+        "stability" | "stability-ai" | "sd3" | "stable-diffusion" => "stability".to_string(),
+        "deepseek" | "deepseek-v4" => "deepseek".to_string(),
+        "mistral" | "mistral-ai" => "mistral".to_string(),
+        "cohere" | "command-a" => "cohere".to_string(),
+        "cerebras" => "cerebras".to_string(),
+        "fireworks" | "fireworks-ai" => "fireworks".to_string(),
+        "litellm" | "local" => "litellm".to_string(),
+        "ollama" => "ollama".to_string(),
+        _ => "custom".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +1794,99 @@ mod tests {
             turn2.prefix_hash, turn1.prefix_hash,
             "stable prefix must stay identical across refinements for cached-input hits"
         );
+    }
+
+    #[test]
+    fn byok_validation_normalizes_valid_inputs_and_rejects_malformed() {
+        assert_eq!(
+            validate_byok_base_url("  https://api.openai.com/v1/  ").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_byok_base_url("http://localhost:4000/v1/").unwrap(),
+            "http://localhost:4000/v1"
+        );
+        assert!(validate_byok_base_url("ftp://example.com").is_err());
+        assert!(validate_byok_base_url("https://").is_err());
+        assert!(validate_byok_base_url("https://api.openai.com/v1 bad").is_err());
+
+        assert_eq!(
+            validate_byok_api_key("  sk-proj-12345678  ").unwrap(),
+            "sk-proj-12345678"
+        );
+        assert!(validate_byok_api_key("abc").is_err());
+        assert!(validate_byok_api_key("sk-key with spaces").is_err());
+
+        assert_eq!(
+            validate_byok_model_id(" gpt-image-2.6-sunburst ", "model").unwrap(),
+            "gpt-image-2.6-sunburst"
+        );
+        assert!(validate_byok_model_id("", "model").is_err());
+        assert!(validate_byok_model_id("bad model id", "model").is_err());
+
+        assert_eq!(
+            infer_provider_id_from_url("https://api.openai.com/v1"),
+            "openai"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("https://openrouter.ai/api/v1"),
+            "openrouter"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("http://127.0.0.1:4000/v1"),
+            "litellm"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("https://gateway.internal.example/v1"),
+            "custom"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("https://api.replicate.com/v1"),
+            "replicate"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("https://api.ideogram.ai"),
+            "ideogram"
+        );
+        assert_eq!(
+            infer_provider_id_from_url("https://api.stability.ai"),
+            "stability"
+        );
+        assert_eq!(
+            infer_provider_id_from_url_for_channel(
+                "https://api.deepseek.com/v1",
+                ByokChannel::Text
+            ),
+            "deepseek"
+        );
+        assert_eq!(
+            infer_provider_id_from_url_for_channel("https://api.mistral.ai/v1", ByokChannel::Text),
+            "mistral"
+        );
+        assert_eq!(
+            infer_provider_id_from_url_for_channel(
+                "https://api.cohere.ai/compatibility/v1",
+                ByokChannel::Text
+            ),
+            "cohere"
+        );
+        assert_eq!(
+            infer_provider_id_from_url_for_channel("https://api.cerebras.ai/v1", ByokChannel::Text),
+            "cerebras"
+        );
+        assert_eq!(
+            infer_provider_id_from_url_for_channel(
+                "https://api.fireworks.ai/inference/v1",
+                ByokChannel::Text
+            ),
+            "fireworks"
+        );
+        assert_eq!(normalize_byok_provider_id("stability-ai"), "stability");
+        assert_eq!(normalize_byok_provider_id("fireworks-ai"), "fireworks");
+        assert!(builtin_byok_presets()
+            .iter()
+            .any(|p| p.id == "openai" && p.recommended));
+        assert_eq!(builtin_image_byok_presets().len(), 12);
+        assert_eq!(builtin_text_byok_presets().len(), 14);
     }
 }

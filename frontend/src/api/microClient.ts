@@ -1,16 +1,26 @@
 // [LAYER: UI]
-import type {
-  HybridComposeRequest,
-  HybridComposeResponse,
-  HybridConfigUpdate,
-  HybridModelInfo,
-  MicroSession,
-  MicroSessionSummary,
-  MoodCollectionItem,
-  PseudoInferenceRequest,
-  PseudoInferenceResponse,
-  StyleCollectionItem,
-  WeightEngineStatus,
+import {
+  getByokChannelSchema,
+  type ByokChannel,
+  type ByokChannelConfigUpdate,
+  type ByokChannelInfo,
+  type ByokChannelVerifyRequest,
+  type ByokOverview,
+  type ByokProviderHealth,
+  type ByokVerificationState,
+  type HybridComposeRequest,
+  type HybridComposeResponse,
+  type HybridConfigUpdate,
+  type HybridModelInfo,
+  type HybridVerifyRequest,
+  type MicroSession,
+  type MicroSessionSummary,
+  type MoodCollectionItem,
+  type PseudoInferenceRequest,
+  type PseudoInferenceResponse,
+  type RegisteredProviderSummary,
+  type StyleCollectionItem,
+  type WeightEngineStatus,
 } from "../types/micro";
 
 async function microFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -109,5 +119,44 @@ export const microApi = {
     microFetch<HybridModelInfo>("/api/micro/hybrid/config", {
       method: "POST",
       body: JSON.stringify(update),
+    }),
+
+  verifyHybridConnection: (req: HybridVerifyRequest = {}) =>
+    microFetch<ByokVerificationState>("/api/micro/hybrid/verify", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  byokOverview: () => microFetch<ByokOverview>("/api/micro/byok"),
+
+  byokProviders: (channel?: ByokChannel) =>
+    microFetch<{ providers: RegisteredProviderSummary[] }>(
+      channel
+        ? `/api/micro/byok/providers?channel=${encodeURIComponent(channel)}`
+        : "/api/micro/byok/providers",
+    ),
+
+  byokChannelInfo: (channel: ByokChannel) =>
+    microFetch<ByokChannelInfo>(getByokChannelSchema(channel).apiBasePath),
+
+  updateByokChannelConfig: (channel: ByokChannel, update: ByokChannelConfigUpdate) =>
+    microFetch<ByokChannelInfo>(getByokChannelSchema(channel).configPath, {
+      method: "POST",
+      body: JSON.stringify(update),
+    }),
+
+  verifyByokChannelConnection: (channel: ByokChannel, req: ByokChannelVerifyRequest = {}) =>
+    microFetch<ByokVerificationState>(getByokChannelSchema(channel).verifyPath, {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  byokRouterHealth: () =>
+    microFetch<{ providers: ByokProviderHealth[] }>("/api/micro/byok/router/health"),
+
+  resetByokRouterCircuit: (providerId?: string) =>
+    microFetch<{ providers: ByokProviderHealth[] }>("/api/micro/byok/router/reset", {
+      method: "POST",
+      body: JSON.stringify(providerId ? { provider_id: providerId } : {}),
     }),
 };

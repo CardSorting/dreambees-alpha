@@ -20,15 +20,16 @@ use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 use crate::core::{
-    AlphaCapabilityAdapter, HybridComposeRequest, HybridConfigUpdate, PseudoInferenceRequest,
+    AlphaCapabilityAdapter, ByokChannelConfigUpdate, ByokChannelVerifyRequest,
+    HybridComposeRequest, HybridConfigUpdate, HybridVerifyRequest, PseudoInferenceRequest,
     StoreService,
 };
 use crate::domain::{
-    AciDiscoveryQuery, AddCartItemRequest, AdjustInventoryRequest, ChangePasswordRequest,
-    CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest, EvalCase, FabricError,
-    FulfillOrderRequest, LoginRequest, PublicUser, RegisterRequest, TransitionOrderRequest,
-    UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest, UpsertMediaAssetRequest,
-    UpsertPageRequest, UserRole, ValidatePromoRequest,
+    AciDiscoveryQuery, AddCartItemRequest, AdjustInventoryRequest, ByokChannel,
+    ChangePasswordRequest, CheckoutCartRequest, CreateProductRequest, CreatePromotionRequest,
+    EvalCase, FabricError, FulfillOrderRequest, LoginRequest, PublicUser, RegisterRequest,
+    TransitionOrderRequest, UpdateCartItemRequest, UpdateProductRequest, UpdateStoreConfigRequest,
+    UpsertMediaAssetRequest, UpsertPageRequest, UserRole, ValidatePromoRequest,
 };
 use crate::plumbing::crypto::sha256_hex;
 use crate::plumbing::sync::SlidingWindowRateLimiter;
@@ -175,6 +176,42 @@ pub fn build_router(store: StoreService) -> Router {
         .route(
             "/api/micro/hybrid/config",
             post(micro_hybrid_config_handler),
+        )
+        .route(
+            "/api/micro/hybrid/verify",
+            post(micro_hybrid_verify_handler),
+        )
+        // Dedicated BYOK URL schemas: Provider Catalog + Router Health + Image Models vs AI Text Generation Models
+        .route("/api/micro/byok", get(micro_byok_overview_handler))
+        .route(
+            "/api/micro/byok/providers",
+            get(micro_byok_providers_handler),
+        )
+        .route(
+            "/api/micro/byok/router/health",
+            get(micro_byok_router_health_handler),
+        )
+        .route(
+            "/api/micro/byok/router/reset",
+            post(micro_byok_router_reset_handler),
+        )
+        .route("/api/micro/byok/image", get(micro_byok_image_info_handler))
+        .route(
+            "/api/micro/byok/image/config",
+            post(micro_byok_image_config_handler),
+        )
+        .route(
+            "/api/micro/byok/image/verify",
+            post(micro_byok_image_verify_handler),
+        )
+        .route("/api/micro/byok/text", get(micro_byok_text_info_handler))
+        .route(
+            "/api/micro/byok/text/config",
+            post(micro_byok_text_config_handler),
+        )
+        .route(
+            "/api/micro/byok/text/verify",
+            post(micro_byok_text_verify_handler),
         )
         .route(
             "/api/micro/generated/:filename",
@@ -1385,7 +1422,145 @@ async fn micro_hybrid_config_handler(
     State(state): State<AppState>,
     Json(req): Json<HybridConfigUpdate>,
 ) -> Response {
-    Json(state.store.micro_engine().update_hybrid_config(req)).into_response()
+    match state.store.micro_engine().update_hybrid_config(req) {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_hybrid_verify_handler(
+    State(state): State<AppState>,
+    body: Option<Json<HybridVerifyRequest>>,
+) -> Response {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match state
+        .store
+        .micro_engine()
+        .verify_hybrid_connection(req)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ByokProvidersQuery {
+    channel: Option<ByokChannel>,
+}
+
+#[derive(Deserialize, Default)]
+struct ByokRouterResetReq {
+    provider_id: Option<String>,
+}
+
+async fn micro_byok_overview_handler(State(state): State<AppState>) -> Response {
+    Json(state.store.micro_engine().byok_overview()).into_response()
+}
+
+async fn micro_byok_providers_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ByokProvidersQuery>,
+) -> Response {
+    let providers = state.store.micro_engine().byok_provider_catalog(q.channel);
+    Json(json!({ "providers": providers })).into_response()
+}
+
+async fn micro_byok_router_health_handler(State(state): State<AppState>) -> Response {
+    let health = state.store.micro_engine().byok_router_health();
+    Json(json!({ "providers": health })).into_response()
+}
+
+async fn micro_byok_router_reset_handler(
+    State(state): State<AppState>,
+    body: Option<Json<ByokRouterResetReq>>,
+) -> Response {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let health = state
+        .store
+        .micro_engine()
+        .reset_byok_router_circuit(req.provider_id.as_deref());
+    Json(json!({ "providers": health })).into_response()
+}
+
+async fn micro_byok_image_info_handler(State(state): State<AppState>) -> Response {
+    Json(
+        state
+            .store
+            .micro_engine()
+            .byok_channel_info(ByokChannel::Image),
+    )
+    .into_response()
+}
+
+async fn micro_byok_image_config_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ByokChannelConfigUpdate>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .update_byok_channel_config(ByokChannel::Image, req)
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_byok_image_verify_handler(
+    State(state): State<AppState>,
+    body: Option<Json<ByokChannelVerifyRequest>>,
+) -> Response {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match state
+        .store
+        .micro_engine()
+        .verify_byok_channel_connection(ByokChannel::Image, req)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_byok_text_info_handler(State(state): State<AppState>) -> Response {
+    Json(
+        state
+            .store
+            .micro_engine()
+            .byok_channel_info(ByokChannel::Text),
+    )
+    .into_response()
+}
+
+async fn micro_byok_text_config_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ByokChannelConfigUpdate>,
+) -> Response {
+    match state
+        .store
+        .micro_engine()
+        .update_byok_channel_config(ByokChannel::Text, req)
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => map_error(e),
+    }
+}
+
+async fn micro_byok_text_verify_handler(
+    State(state): State<AppState>,
+    body: Option<Json<ByokChannelVerifyRequest>>,
+) -> Response {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    match state
+        .store
+        .micro_engine()
+        .verify_byok_channel_connection(ByokChannel::Text, req)
+        .await
+    {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => map_error(e),
+    }
 }
 
 async fn micro_generated_image_handler(
